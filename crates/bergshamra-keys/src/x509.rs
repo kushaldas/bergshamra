@@ -14,7 +14,8 @@ use tsp_ltv::crypto::verify::{
     verify_certificate_signature_with_policy, verify_signature_by_algid_with_policy,
     SignaturePolicy,
 };
-use tsp_ltv::trust::{build_chain_from_pool_with_policy, trust_anchor_subjects, TrustStore};
+use tsp_ltv::error::TrustError;
+use tsp_ltv::trust::TrustStore;
 use x509_cert::Certificate;
 
 /// The signature-algorithm policy applied to certificate-chain verification.
@@ -135,18 +136,13 @@ pub fn validate_cert_chain(
         return Ok(());
     }
 
-    // Build an ordered chain from leaf through intermediates. The per-link
-    // signature checks honour the same policy the trust store will use, so a
-    // weak-but-valid link is not dropped before verify_chain runs.
-    let anchor_subjects = trust_anchor_subjects(&trust_store);
-    let chain =
-        build_chain_from_pool_with_policy(&leaf, &pool, &anchor_subjects, None, &sig_policy)
-            .map_err(|e| Error::Certificate(format!("cannot build certificate chain: {e}")))?;
-
-    // Verify the chain against the trust store
-    trust_store
-        .verify_chain(&chain, validation_time)
-        .map_err(|e| Error::Certificate(format!("{e}")))?;
+    // Build and verify a path from the leaf through the available
+    // intermediates. Multiple certificates can legitimately share a subject,
+    // so keep trying candidates until an entire path authenticates. In
+    // particular, an attacker-controlled XML certificate must not shadow a
+    // configured intermediate merely by appearing first in the pool.
+    build_verified_chain(&leaf, &pool, &trust_store, &sig_policy, validation_time)
+        .map_err(|e| Error::Certificate(format!("cannot verify certificate chain: {e}")))?;
 
     // Check CRLs against the leaf cert
     if !config.crls.is_empty() {
@@ -162,6 +158,95 @@ pub fn validate_cert_chain(
     }
 
     Ok(())
+}
+
+/// Find a signature-valid path that the trust store accepts.
+///
+/// Issuer names are not unique identifiers. This bounded depth-first search
+/// therefore explores every matching issuer instead of trusting pool order.
+/// Each recursion verifies the complete path accumulated so far, preserving
+/// all of [`TrustStore::verify_chain`] extension, time, and anchor checks.
+fn build_verified_chain(
+    leaf: &Certificate,
+    pool: &[Certificate],
+    trust_store: &TrustStore,
+    sig_policy: &SignaturePolicy,
+    validation_time: Option<der::DateTime>,
+) -> Result<Vec<Certificate>, TrustError> {
+    let leaf_der = leaf
+        .to_der()
+        .map_err(|e| TrustError::CertificateParse(format!("DER encode failed: {e}")))?;
+    let mut chain = vec![leaf.clone()];
+    let mut visited = vec![leaf_der];
+    search_verified_chain(
+        &mut chain,
+        &mut visited,
+        pool,
+        trust_store,
+        sig_policy,
+        validation_time,
+    )
+}
+
+fn search_verified_chain(
+    chain: &mut Vec<Certificate>,
+    visited: &mut Vec<Vec<u8>>,
+    pool: &[Certificate],
+    trust_store: &TrustStore,
+    sig_policy: &SignaturePolicy,
+    validation_time: Option<der::DateTime>,
+) -> Result<Vec<Certificate>, TrustError> {
+    let mut last_error = match trust_store.verify_chain(chain, validation_time) {
+        Ok(_) => return Ok(chain.clone()),
+        Err(error) => error,
+    };
+
+    // Match tsp-ltv's default maximum of ten intermediates, excluding the
+    // leaf, to bound work and prevent cycles from causing unbounded recursion.
+    if chain.len() >= 11 {
+        return Err(last_error);
+    }
+
+    let current = chain
+        .last()
+        .expect("chain always contains the leaf")
+        .clone();
+    let issuer_name = current.tbs_certificate.issuer.clone();
+    for candidate in pool {
+        if candidate.tbs_certificate.subject != issuer_name {
+            continue;
+        }
+        let candidate_der = candidate
+            .to_der()
+            .map_err(|e| TrustError::CertificateParse(format!("DER encode failed: {e}")))?;
+        if visited.contains(&candidate_der) {
+            continue;
+        }
+        if let Err(error) =
+            verify_certificate_signature_with_policy(&current, candidate, sig_policy)
+        {
+            last_error = error;
+            continue;
+        }
+
+        chain.push(candidate.clone());
+        visited.push(candidate_der);
+        match search_verified_chain(
+            chain,
+            visited,
+            pool,
+            trust_store,
+            sig_policy,
+            validation_time,
+        ) {
+            Ok(chain) => return Ok(chain),
+            Err(error) => last_error = error,
+        }
+        visited.pop();
+        chain.pop();
+    }
+
+    Err(last_error)
 }
 
 /// Parse a verification time string into a `der::DateTime`.
@@ -260,8 +345,6 @@ fn check_crls(
 
     let leaf_serial = &leaf.tbs_certificate.serial_number;
     let verif_time = resolve_verification_time(verification_time_str)?;
-    let anchor_subjects = trust_anchor_subjects(trust_store);
-
     for crl_der in crls {
         let crl = CertificateList::from_der(crl_der)
             .map_err(|e| Error::Certificate(format!("failed to parse CRL: {e}")))?;
@@ -329,16 +412,9 @@ fn check_crls(
                     }
                 }
             } else {
-                let Ok(chain) = build_chain_from_pool_with_policy(
-                    issuer,
-                    pool,
-                    &anchor_subjects,
-                    None,
-                    sig_policy,
-                ) else {
-                    return false;
-                };
-                if trust_store.verify_chain(&chain, validation_time).is_err() {
+                if build_verified_chain(issuer, pool, trust_store, sig_policy, validation_time)
+                    .is_err()
+                {
                     return false;
                 }
             }
@@ -568,6 +644,49 @@ mod tests {
     }
 
     #[test]
+    fn forged_ancestor_cannot_hide_a_revoking_crl() {
+        let root = include_bytes!("../tests/data/x509/path-root.der");
+        let parent = include_bytes!("../tests/data/x509/path-parent.der");
+        let issuer = include_bytes!("../tests/data/x509/path-issuer.der");
+        let leaf = include_bytes!("../tests/data/x509/path-leaf.der");
+        let crls = [include_bytes!("../tests/data/x509/path-issuer.crl.der").to_vec()];
+        let anchors = [root.to_vec(), leaf.to_vec()];
+        let configured = [issuer.to_vec(), parent.to_vec()];
+        let mut cfg = config(&anchors);
+        cfg.untrusted_certs = &configured;
+        validate_cert_chain(leaf, &[], &cfg).unwrap();
+        cfg.crls = &crls;
+        assert!(validate_cert_chain(leaf, &[], &cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("has been revoked"));
+
+        let mut forged = Certificate::from_der(parent).unwrap();
+        forged.tbs_certificate.serial_number = x509_cert::serial_number::SerialNumber::from(99u32);
+        let forged = forged.to_der().unwrap();
+        // The copied parent key still verifies the issuer, but its own
+        // certificate signature is invalid. Both input sources must retry.
+        for from_xml in [true, false] {
+            let mut cfg = config(&anchors);
+            cfg.crls = &crls;
+            let extra = if from_xml {
+                vec![forged.clone()]
+            } else {
+                vec![forged.clone(), issuer.to_vec(), parent.to_vec()]
+            };
+            let additional = if from_xml {
+                cfg.untrusted_certs = &configured;
+                extra.as_slice()
+            } else {
+                cfg.untrusted_certs = &extra;
+                &[]
+            };
+            let err = validate_cert_chain(leaf, additional, &cfg).unwrap_err();
+            assert!(err.to_string().contains("has been revoked"), "{err}");
+        }
+    }
+
+    #[test]
     fn crl_issuer_must_be_authorized_to_sign_crls() {
         let issuer = issuer_without_crl_sign();
         let anchors = [LEAF.to_vec(), issuer.to_der().unwrap()];
@@ -659,5 +778,39 @@ mod tests {
         config.verification_time = Some("2026-12-03+12:00:00");
         config.trusted_certs = &[];
         assert!(validate_cert_chain(&cert, &[], &config).is_err());
+    }
+
+    #[cfg(all(feature = "post-quantum", feature = "rustcrypto"))]
+    #[test]
+    fn ml_dsa_signed_chain_and_crl_are_verified() {
+        let root = include_bytes!("../tests/data/x509/pq-ml-dsa-44-root.der");
+        let intermediate = include_bytes!("../tests/data/x509/pq-ml-dsa-44-intermediate.der");
+        let leaf = include_bytes!("../tests/data/x509/pq-ml-dsa-44-leaf.der");
+        let crl = include_bytes!("../tests/data/x509/pq-ml-dsa-44.crl.der");
+        let anchors = [root.to_vec()];
+        let issuers = [intermediate.to_vec()];
+        let mut cfg = config(&anchors);
+        cfg.untrusted_certs = &issuers;
+        cfg.verification_time = Some("2026-12-03+12:00:00");
+
+        // The unpinned leaf and intermediate are both ML-DSA-44 signed, so
+        // accepting this chain necessarily exercises PQ signature support.
+        validate_cert_chain(leaf, &[], &cfg).unwrap();
+
+        let mut tampered_leaf = Certificate::from_der(leaf).unwrap();
+        tampered_leaf.tbs_certificate.serial_number =
+            x509_cert::serial_number::SerialNumber::from(99u32);
+        assert!(validate_cert_chain(&tampered_leaf.to_der().unwrap(), &[], &cfg).is_err());
+
+        let crls = [crl.to_vec()];
+        cfg.crls = &crls;
+        let err = validate_cert_chain(leaf, &[], &cfg).unwrap_err();
+        assert!(err.to_string().contains("has been revoked"), "{err}");
+
+        let mut tampered_crl = crl.to_vec();
+        *tampered_crl.last_mut().unwrap() ^= 1;
+        let tampered_crls = [tampered_crl];
+        cfg.crls = &tampered_crls;
+        validate_cert_chain(leaf, &[], &cfg).unwrap();
     }
 }
