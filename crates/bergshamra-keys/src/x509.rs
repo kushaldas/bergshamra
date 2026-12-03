@@ -18,6 +18,61 @@ use tsp_ltv::error::TrustError;
 use tsp_ltv::trust::TrustStore;
 use x509_cert::Certificate;
 
+/// Maximum path expansions and signature verifications per validation.
+///
+/// Certificate pools can contain many certificates with the same subject and
+/// key. A depth limit alone does not prevent a combinatorial path search, so a
+/// single budget is shared by the leaf-chain and CRL-issuer searches.
+const MAX_CERTIFICATE_VALIDATION_WORK: usize = 1024;
+
+#[derive(Debug)]
+enum ChainSearchError {
+    Validation(TrustError),
+    WorkBudgetExhausted,
+}
+
+impl std::fmt::Display for ChainSearchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Validation(error) => error.fmt(f),
+            Self::WorkBudgetExhausted => {
+                f.write_str("certificate validation work budget exhausted")
+            }
+        }
+    }
+}
+
+impl From<TrustError> for ChainSearchError {
+    fn from(error: TrustError) -> Self {
+        Self::Validation(error)
+    }
+}
+
+#[derive(Debug)]
+struct ValidationState {
+    validation_time: Option<der::DateTime>,
+    remaining_work: usize,
+}
+
+impl ValidationState {
+    fn new(validation_time: Option<der::DateTime>, work_limit: usize) -> Self {
+        Self {
+            validation_time,
+            remaining_work: work_limit,
+        }
+    }
+
+    /// Reserve work before performing path expansion or signature checks.
+    fn consume(&mut self, amount: usize) -> Result<(), ChainSearchError> {
+        if self.remaining_work < amount {
+            self.remaining_work = 0;
+            return Err(ChainSearchError::WorkBudgetExhausted);
+        }
+        self.remaining_work -= amount;
+        Ok(())
+    }
+}
+
 /// The signature-algorithm policy applied to certificate-chain verification.
 ///
 /// When bergshamra is built with the `legacy-algorithms` feature, certificate
@@ -112,6 +167,8 @@ pub fn validate_cert_chain(
     } else {
         Some(resolve_verification_time(config.verification_time)?)
     };
+    let mut validation_state =
+        ValidationState::new(validation_time, MAX_CERTIFICATE_VALIDATION_WORK);
 
     // Exact certificate pins establish trust out of band. Equal subject and
     // issuer names mean self-issued, not necessarily self-signed: a rollover
@@ -130,7 +187,7 @@ pub fn validate_cert_chain(
                 &pool,
                 &trust_store,
                 &sig_policy,
-                validation_time,
+                &mut validation_state,
             )?;
         }
         return Ok(());
@@ -141,8 +198,14 @@ pub fn validate_cert_chain(
     // so keep trying candidates until an entire path authenticates. In
     // particular, an attacker-controlled XML certificate must not shadow a
     // configured intermediate merely by appearing first in the pool.
-    build_verified_chain(&leaf, &pool, &trust_store, &sig_policy, validation_time)
-        .map_err(|e| Error::Certificate(format!("cannot verify certificate chain: {e}")))?;
+    build_verified_chain(
+        &leaf,
+        &pool,
+        &trust_store,
+        &sig_policy,
+        &mut validation_state,
+    )
+    .map_err(|e| Error::Certificate(format!("cannot verify certificate chain: {e}")))?;
 
     // Check CRLs against the leaf cert
     if !config.crls.is_empty() {
@@ -153,7 +216,7 @@ pub fn validate_cert_chain(
             &pool,
             &trust_store,
             &sig_policy,
-            validation_time,
+            &mut validation_state,
         )?;
     }
 
@@ -171,8 +234,8 @@ fn build_verified_chain(
     pool: &[Certificate],
     trust_store: &TrustStore,
     sig_policy: &SignaturePolicy,
-    validation_time: Option<der::DateTime>,
-) -> Result<Vec<Certificate>, TrustError> {
+    validation_state: &mut ValidationState,
+) -> Result<Vec<Certificate>, ChainSearchError> {
     let leaf_der = leaf
         .to_der()
         .map_err(|e| TrustError::CertificateParse(format!("DER encode failed: {e}")))?;
@@ -184,7 +247,7 @@ fn build_verified_chain(
         pool,
         trust_store,
         sig_policy,
-        validation_time,
+        validation_state,
     )
 }
 
@@ -194,9 +257,12 @@ fn search_verified_chain(
     pool: &[Certificate],
     trust_store: &TrustStore,
     sig_policy: &SignaturePolicy,
-    validation_time: Option<der::DateTime>,
-) -> Result<Vec<Certificate>, TrustError> {
-    let mut last_error = match trust_store.verify_chain(chain, validation_time) {
+    validation_state: &mut ValidationState,
+) -> Result<Vec<Certificate>, ChainSearchError> {
+    // `verify_chain` can verify every link and try every matching anchor.
+    // Reserve the conservative upper bound before entering that opaque call.
+    validation_state.consume(chain.len().saturating_add(trust_store.len()))?;
+    let mut last_error = match trust_store.verify_chain(chain, validation_state.validation_time) {
         Ok(_) => return Ok(chain.clone()),
         Err(error) => error,
     };
@@ -204,7 +270,7 @@ fn search_verified_chain(
     // Match tsp-ltv's default maximum of ten intermediates, excluding the
     // leaf, to bound work and prevent cycles from causing unbounded recursion.
     if chain.len() >= 11 {
-        return Err(last_error);
+        return Err(ChainSearchError::Validation(last_error));
     }
 
     let current = chain
@@ -222,6 +288,7 @@ fn search_verified_chain(
         if visited.contains(&candidate_der) {
             continue;
         }
+        validation_state.consume(1)?;
         if let Err(error) =
             verify_certificate_signature_with_policy(&current, candidate, sig_policy)
         {
@@ -237,16 +304,17 @@ fn search_verified_chain(
             pool,
             trust_store,
             sig_policy,
-            validation_time,
+            validation_state,
         ) {
             Ok(chain) => return Ok(chain),
-            Err(error) => last_error = error,
+            Err(ChainSearchError::Validation(error)) => last_error = error,
+            Err(error @ ChainSearchError::WorkBudgetExhausted) => return Err(error),
         }
         visited.pop();
         chain.pop();
     }
 
-    Err(last_error)
+    Err(ChainSearchError::Validation(last_error))
 }
 
 /// Parse a verification time string into a `der::DateTime`.
@@ -339,7 +407,7 @@ fn check_crls(
     pool: &[Certificate],
     trust_store: &TrustStore,
     sig_policy: &SignaturePolicy,
-    validation_time: Option<der::DateTime>,
+    validation_state: &mut ValidationState,
 ) -> Result<(), Error> {
     use x509_cert::crl::CertificateList;
 
@@ -390,46 +458,56 @@ fn check_crls(
         let Some(signature) = crl.signature.as_bytes() else {
             continue;
         };
-        let authenticated = pool.iter().chain(trust_store.certificates()).any(|issuer| {
+        let mut authenticated = false;
+        for issuer in pool.iter().chain(trust_store.certificates()) {
             if issuer.tbs_certificate.subject != leaf.tbs_certificate.issuer {
-                return false;
+                continue;
             }
             // Names alone are insufficient, including during CA key rollover.
+            validation_state
+                .consume(1)
+                .map_err(|error| Error::Certificate(error.to_string()))?;
             if verify_certificate_signature_with_policy(leaf, issuer, sig_policy).is_err() {
-                return false;
+                continue;
             }
             // Verifying the leaf authenticates only this key, not the issuer's
             // certificate fields. An untrusted duplicate can copy the key and
             // alter KeyUsage. Authenticate the entire issuer certificate before
             // relying on its permissions; an exact anchor is trusted out of band.
             let Ok(issuer_der) = issuer.to_der() else {
-                return false;
+                continue;
             };
             if trust_store.contains_der(&issuer_der) {
-                if let Some(time) = validation_time {
+                if let Some(time) = validation_state.validation_time {
                     if check_cert_time_validity(issuer, &time).is_err() {
-                        return false;
+                        continue;
                     }
                 }
             } else {
-                if build_verified_chain(issuer, pool, trust_store, sig_policy, validation_time)
-                    .is_err()
+                match build_verified_chain(issuer, pool, trust_store, sig_policy, validation_state)
                 {
-                    return false;
+                    Ok(_) => {}
+                    Err(ChainSearchError::Validation(_)) => continue,
+                    Err(error @ ChainSearchError::WorkBudgetExhausted) => {
+                        return Err(Error::Certificate(error.to_string()));
+                    }
                 }
             }
             match issuer
                 .tbs_certificate
                 .get::<x509_cert::ext::pkix::KeyUsage>()
             {
-                Ok(Some((_, usage))) if !usage.crl_sign() => return false,
-                Err(_) => return false,
+                Ok(Some((_, usage))) if !usage.crl_sign() => continue,
+                Err(_) => continue,
                 _ => {}
             }
             let Ok(spki) = issuer.tbs_certificate.subject_public_key_info.to_der() else {
-                return false;
+                continue;
             };
-            verify_signature_by_algid_with_policy(
+            validation_state
+                .consume(1)
+                .map_err(|error| Error::Certificate(error.to_string()))?;
+            if verify_signature_by_algid_with_policy(
                 &tbs,
                 signature,
                 &spki,
@@ -437,7 +515,11 @@ fn check_crls(
                 sig_policy,
             )
             .is_ok()
-        });
+            {
+                authenticated = true;
+                break;
+            }
+        }
         if !authenticated {
             continue;
         }
@@ -510,6 +592,68 @@ mod tests {
     fn pinned_self_signed_certificate_remains_trusted() {
         let anchors = [ROOT.to_vec()];
         validate_cert_chain(ROOT, &[], &config(&anchors)).unwrap();
+    }
+
+    #[test]
+    fn validation_budget_bounds_alternative_path_search() {
+        let leaf = Certificate::from_der(LEAF).unwrap();
+        let root = Certificate::from_der(ROOT).unwrap();
+        let mut pool = Vec::new();
+        for serial in 10u32..13 {
+            let mut forged = root.clone();
+            forged.tbs_certificate.serial_number =
+                x509_cert::serial_number::SerialNumber::from(serial);
+            pool.push(forged);
+        }
+
+        // Every forged certificate has the real issuer's subject and key, so
+        // it verifies the leaf. Its altered TBS cannot itself authenticate,
+        // forcing the search to explore alternative same-name paths.
+        let mut trust_store = TrustStore::new().with_signature_policy(cert_signature_policy());
+        trust_store.add_der_certificate(OTHER).unwrap();
+        let validation_time = Some(resolve_verification_time(Some("2040-01-01+00:00:00")).unwrap());
+        let mut validation_state = ValidationState::new(validation_time, 12);
+        let error = build_verified_chain(
+            &leaf,
+            &pool,
+            &trust_store,
+            &cert_signature_policy(),
+            &mut validation_state,
+        )
+        .unwrap_err();
+        assert!(matches!(error, ChainSearchError::WorkBudgetExhausted));
+    }
+
+    #[test]
+    fn chain_and_crl_searches_share_work_budget() {
+        let leaf = Certificate::from_der(LEAF).unwrap();
+        let mut trust_store = TrustStore::new().with_signature_policy(cert_signature_policy());
+        trust_store.add_der_certificate(ROOT).unwrap();
+        let validation_time = Some(resolve_verification_time(Some("2040-01-01+00:00:00")).unwrap());
+        let mut validation_state = ValidationState::new(validation_time, 2);
+
+        build_verified_chain(
+            &leaf,
+            &[],
+            &trust_store,
+            &cert_signature_policy(),
+            &mut validation_state,
+        )
+        .unwrap();
+
+        // Chain verification consumed the shared budget. CRL issuer
+        // authentication must now fail closed, not ignore the revoking CRL.
+        let error = check_crls(
+            &leaf,
+            &[CRL.to_vec()],
+            Some("2040-01-01+00:00:00"),
+            &[],
+            &trust_store,
+            &cert_signature_policy(),
+            &mut validation_state,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("work budget exhausted"));
     }
 
     #[test]
