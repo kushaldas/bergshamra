@@ -373,3 +373,14 @@ exactly. Existing chain/validity/usage/constraint/revocation checks remain.
 Ed25519/X25519 have moved together to 3.x; Curve25519 resolves to 5.1.0.
 The workspace uses tsp-ltv 0.7.0 from crates.io. Use one document provider;
 the RustCrypto provider is retained for PQ operations.
+
+Exact certificate pins establish trust without requiring a self-signature,
+including same-name CA rollover certificates signed by the previous key.
+Certificate validity checks still apply. Optional CRLs affect revocation only
+when their issuer name matches and an issuer key verifies both the leaf
+certificate and the CRL signature; the issuer's key usage must allow CRL signing
+when specified. Supply that issuer certificate in the trusted certificates,
+untrusted intermediates, or additional certificates for a pinned CA-issued leaf.
+Unrelated or unverifiable CRLs and unsupported scoped, delta, or indirect CRLs
+are ignored. This optional check does not establish complete revocation coverage
+or enforce CRL freshness; revocation dates still respect the verification time.

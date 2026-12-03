@@ -9,8 +9,11 @@
 //! infrastructure used across the e-signing family of crates.
 
 use bergshamra_core::Error;
-use der::Decode;
-use tsp_ltv::crypto::verify::SignaturePolicy;
+use der::{Decode, Encode};
+use tsp_ltv::crypto::verify::{
+    verify_certificate_signature_with_policy, verify_signature_by_algid_with_policy,
+    SignaturePolicy,
+};
 use tsp_ltv::trust::{build_chain_from_pool_with_policy, trust_anchor_subjects, TrustStore};
 use x509_cert::Certificate;
 
@@ -40,7 +43,10 @@ pub struct CertValidationConfig<'a> {
     pub trusted_certs: &'a [Vec<u8>],
     /// Untrusted intermediate certificates (DER-encoded).
     pub untrusted_certs: &'a [Vec<u8>],
-    /// CRLs (DER-encoded).
+    /// Optional CRLs (DER-encoded). Only direct, issuer-authenticated CRLs
+    /// affect revocation; unrelated or unverifiable CRLs are ignored.
+    /// Supply the issuing certificate among the trusted, untrusted, or
+    /// additional certificates when pinning a CA-issued leaf.
     pub crls: &'a [Vec<u8>],
     /// Override verification time (format: "YYYY-MM-DD+HH:MM:SS").
     pub verification_time: Option<&'a str>,
@@ -53,6 +59,9 @@ pub struct CertValidationConfig<'a> {
 /// `leaf_der` is the DER-encoded leaf certificate.
 /// `additional_certs` are extra certs from the XML (the full x509_chain from KeyInfo).
 /// Returns `Ok(())` if the chain is valid, `Err` otherwise.
+/// Exact trusted-certificate pins do not require a self-signature, including
+/// self-issued rollover certificates signed by a previous key. Validity and
+/// authenticated CRL revocation checks still apply.
 pub fn validate_cert_chain(
     leaf_der: &[u8],
     additional_certs: &[Vec<u8>],
@@ -101,25 +110,24 @@ pub fn validate_cert_chain(
         Some(resolve_verification_time(config.verification_time)?)
     };
 
-    // Exact out-of-band certificate trust also supports CA-issued signing
-    // certificates. Such a certificate is not self-signed: its issuer's
-    // signature cannot be verified using its subject public key.
+    // Exact certificate pins establish trust out of band. Equal subject and
+    // issuer names mean self-issued, not necessarily self-signed: a rollover
+    // certificate can be signed by the previous key under the same name.
     let leaf_der_owned = leaf_der.to_vec();
     if trust_store.contains_der(&leaf_der_owned) {
-        if leaf.tbs_certificate.subject == leaf.tbs_certificate.issuer {
-            tsp_ltv::crypto::verify::verify_certificate_signature_with_policy(
-                &leaf,
-                &leaf,
-                &sig_policy,
-            )
-            .map_err(|e| Error::Certificate(format!("self-signature verification failed: {e}")))?;
-        }
         // Check time validity if required
         if let Some(ref time) = validation_time {
             check_cert_time_validity(&leaf, time)?;
         }
         if !config.crls.is_empty() {
-            check_crls(&leaf, config.crls, config.verification_time)?;
+            check_crls(
+                &leaf,
+                config.crls,
+                config.verification_time,
+                &pool,
+                &trust_store,
+                &sig_policy,
+            )?;
         }
         return Ok(());
     }
@@ -139,7 +147,14 @@ pub fn validate_cert_chain(
 
     // Check CRLs against the leaf cert
     if !config.crls.is_empty() {
-        check_crls(&leaf, config.crls, config.verification_time)?;
+        check_crls(
+            &leaf,
+            config.crls,
+            config.verification_time,
+            &pool,
+            &trust_store,
+            &sig_policy,
+        )?;
     }
 
     Ok(())
@@ -222,13 +237,19 @@ fn check_cert_time_validity(cert: &Certificate, verif_time: &der::DateTime) -> R
 
 /// Check leaf certificate against CRLs.
 ///
-/// Always checks all CRLs regardless of CRL time validity (skip-time behavior).
+/// Only direct CRLs authenticated by a key that signed the leaf are applied.
+/// Unrelated or unverifiable CRLs are ignored; this optional denylist check
+/// does not establish that revocation information is complete. CRL freshness
+/// is not enforced, preserving the existing historical/skip-time behavior.
 /// When a cert serial is found in a CRL, it's considered revoked only if the
 /// revocation date is at or before the verification time.
 fn check_crls(
     leaf: &Certificate,
     crls: &[Vec<u8>],
     verification_time_str: Option<&str>,
+    pool: &[Certificate],
+    trust_store: &TrustStore,
+    sig_policy: &SignaturePolicy,
 ) -> Result<(), Error> {
     use x509_cert::crl::CertificateList;
 
@@ -238,6 +259,79 @@ fn check_crls(
     for crl_der in crls {
         let crl = CertificateList::from_der(crl_der)
             .map_err(|e| Error::Certificate(format!("failed to parse CRL: {e}")))?;
+
+        if crl.tbs_cert_list.issuer != leaf.tbs_certificate.issuer {
+            continue;
+        }
+        // Both identifiers must agree before the signed data is interpreted.
+        if crl.signature_algorithm != crl.tbs_cert_list.signature {
+            continue;
+        }
+        // Scoped, delta, and indirect CRLs require additional semantics that
+        // this direct-CRL check does not implement. Never apply their entries
+        // as if they were an unrestricted CRL from the leaf's issuer.
+        if crl
+            .tbs_cert_list
+            .crl_extensions
+            .iter()
+            .flatten()
+            .any(|ext| {
+                ext.critical
+                    || matches!(ext.extn_id.to_string().as_str(), "2.5.29.27" | "2.5.29.28")
+            })
+            || crl
+                .tbs_cert_list
+                .revoked_certificates
+                .iter()
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .crl_entry_extensions
+                        .iter()
+                        .flatten()
+                        .any(|ext| ext.critical || ext.extn_id.to_string() == "2.5.29.29")
+                })
+        {
+            continue;
+        }
+        let tbs = crl
+            .tbs_cert_list
+            .to_der()
+            .map_err(|e| Error::Certificate(format!("failed to encode CRL: {e}")))?;
+        let Some(signature) = crl.signature.as_bytes() else {
+            continue;
+        };
+        let authenticated = pool.iter().chain(trust_store.certificates()).any(|issuer| {
+            if issuer.tbs_certificate.subject != leaf.tbs_certificate.issuer {
+                return false;
+            }
+            // Names alone are insufficient, including during CA key rollover.
+            if verify_certificate_signature_with_policy(leaf, issuer, sig_policy).is_err() {
+                return false;
+            }
+            match issuer
+                .tbs_certificate
+                .get::<x509_cert::ext::pkix::KeyUsage>()
+            {
+                Ok(Some((_, usage))) if !usage.crl_sign() => return false,
+                Err(_) => return false,
+                _ => {}
+            }
+            let Ok(spki) = issuer.tbs_certificate.subject_public_key_info.to_der() else {
+                return false;
+            };
+            verify_signature_by_algid_with_policy(
+                &tbs,
+                signature,
+                &spki,
+                &crl.signature_algorithm,
+                sig_policy,
+            )
+            .is_ok()
+        });
+        if !authenticated {
+            continue;
+        }
 
         // Check if the leaf cert's serial is in the revoked list
         if let Some(ref revoked_certs) = crl.tbs_cert_list.revoked_certificates {
@@ -259,10 +353,162 @@ fn check_crls(
     Ok(())
 }
 
-#[cfg(all(test, feature = "post-quantum"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    const ROOT: &[u8] = include_bytes!("../tests/data/x509/root.der");
+    const OTHER: &[u8] = include_bytes!("../tests/data/x509/other.der");
+    const ROGUE: &[u8] = include_bytes!("../tests/data/x509/rogue.der");
+    const LEAF: &[u8] = include_bytes!("../tests/data/x509/leaf.der");
+    const ROLLOVER: &[u8] = include_bytes!("../tests/data/x509/rollover.der");
+    const CRL: &[u8] = include_bytes!("../tests/data/x509/root.crl.der");
+    const OTHER_CRL: &[u8] = include_bytes!("../tests/data/x509/other.crl.der");
+    const ROGUE_CRL: &[u8] = include_bytes!("../tests/data/x509/rogue.crl.der");
+
+    fn config(trusted: &[Vec<u8>]) -> CertValidationConfig<'_> {
+        CertValidationConfig {
+            trusted_certs: trusted,
+            untrusted_certs: &[],
+            crls: &[],
+            verification_time: Some("2040-01-01+00:00:00"),
+            skip_time_checks: false,
+        }
+    }
+
+    #[test]
+    fn pinned_self_issued_rollover_does_not_require_a_self_signature() {
+        let cert = Certificate::from_der(ROLLOVER).unwrap();
+        let issuer = Certificate::from_der(ROOT).unwrap();
+        assert_eq!(cert.tbs_certificate.subject, cert.tbs_certificate.issuer);
+        assert_ne!(
+            cert.tbs_certificate.subject_public_key_info,
+            issuer.tbs_certificate.subject_public_key_info
+        );
+        assert!(
+            verify_certificate_signature_with_policy(&cert, &cert, &cert_signature_policy())
+                .is_err()
+        );
+        verify_certificate_signature_with_policy(&cert, &issuer, &cert_signature_policy()).unwrap();
+        let anchors = [ROLLOVER.to_vec()];
+        validate_cert_chain(ROLLOVER, &[], &config(&anchors)).unwrap();
+        // Matching names do not establish trust when the exact certificate is absent.
+        let unrelated = [OTHER.to_vec()];
+        assert!(validate_cert_chain(ROLLOVER, &[], &config(&unrelated)).is_err());
+    }
+
+    #[test]
+    fn pinned_self_signed_certificate_remains_trusted() {
+        let anchors = [ROOT.to_vec()];
+        validate_cert_chain(ROOT, &[], &config(&anchors)).unwrap();
+    }
+
+    #[test]
+    fn unrelated_crl_with_same_serial_does_not_revoke_pinned_leaf() {
+        let anchors = [LEAF.to_vec(), ROOT.to_vec(), OTHER.to_vec()];
+        let crls = [OTHER_CRL.to_vec()];
+        let mut cfg = config(&anchors);
+        cfg.crls = &crls;
+        validate_cert_chain(LEAF, &[], &cfg).unwrap();
+    }
+
+    #[test]
+    fn same_name_wrong_key_crl_does_not_revoke_pinned_leaf() {
+        let anchors = [LEAF.to_vec(), ROOT.to_vec()];
+        let crls = [ROGUE_CRL.to_vec()];
+        let mut cfg = config(&anchors);
+        cfg.crls = &crls;
+        // Even a certificate that authenticates this CRL cannot vouch for the
+        // leaf unless its key also verifies the leaf's certificate signature.
+        validate_cert_chain(LEAF, &[ROGUE.to_vec()], &cfg).unwrap();
+    }
+
+    #[test]
+    fn tampered_crl_does_not_revoke_pinned_leaf() {
+        let anchors = [LEAF.to_vec(), ROOT.to_vec()];
+        let mut tampered = CRL.to_vec();
+        *tampered.last_mut().unwrap() ^= 1;
+        let crls = [tampered];
+        let mut cfg = config(&anchors);
+        cfg.crls = &crls;
+        validate_cert_chain(LEAF, &[], &cfg).unwrap();
+    }
+
+    #[test]
+    fn authenticated_crl_revokes_pinned_and_chained_leaves() {
+        for leaf in [LEAF, ROLLOVER] {
+            for pinned in [false, true] {
+                let mut anchors = vec![ROOT.to_vec()];
+                if pinned {
+                    anchors.push(leaf.to_vec());
+                }
+                let crls = [CRL.to_vec()];
+                let mut cfg = config(&anchors);
+                // Confirm chain validation succeeds before checking revocation.
+                validate_cert_chain(leaf, &[], &cfg).unwrap();
+                cfg.crls = &crls;
+                let err = validate_cert_chain(leaf, &[], &cfg).unwrap_err();
+                assert!(err.to_string().contains("has been revoked"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_leaf_crl_requires_issuer_from_pool_or_trust_store() {
+        let anchors = [LEAF.to_vec()];
+        let crls = [CRL.to_vec()];
+        let mut cfg = config(&anchors);
+        cfg.crls = &crls;
+        validate_cert_chain(LEAF, &[], &cfg).unwrap();
+        let issuers = [ROOT.to_vec()];
+        let err = validate_cert_chain(LEAF, &issuers, &cfg).unwrap_err();
+        assert!(err.to_string().contains("has been revoked"));
+        cfg.untrusted_certs = &issuers;
+        let err = validate_cert_chain(LEAF, &[], &cfg).unwrap_err();
+        assert!(err.to_string().contains("has been revoked"));
+    }
+
+    #[test]
+    fn crl_issuer_must_be_authorized_to_sign_crls() {
+        use der::asn1::OctetString;
+        use x509_cert::ext::pkix::{KeyUsage, KeyUsages};
+        let mut issuer = Certificate::from_der(ROOT).unwrap();
+        let usage = KeyUsage(KeyUsages::KeyCertSign.into());
+        let ext = issuer
+            .tbs_certificate
+            .extensions
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|ext| ext.extn_id.to_string() == "2.5.29.15")
+            .unwrap();
+        ext.extn_value = OctetString::new(usage.to_der().unwrap()).unwrap();
+        let anchors = [LEAF.to_vec(), issuer.to_der().unwrap()];
+        let crls = [CRL.to_vec()];
+        let mut cfg = config(&anchors);
+        cfg.crls = &crls;
+        validate_cert_chain(LEAF, &[], &cfg).unwrap();
+    }
+
+    #[test]
+    fn authenticated_crl_respects_historical_revocation_time() {
+        let anchors = [LEAF.to_vec(), ROOT.to_vec()];
+        let crls = [CRL.to_vec()];
+        let mut cfg = config(&anchors);
+        cfg.crls = &crls;
+        // Revocation occurs at the leaf's notBefore. Skip certificate time
+        // checks to test a historical instant before that signed revocation.
+        cfg.skip_time_checks = true;
+        cfg.verification_time = Some("2000-01-01+00:00:00");
+        validate_cert_chain(LEAF, &[], &cfg).unwrap();
+        cfg.verification_time = Some("2040-01-01+00:00:00");
+        assert!(validate_cert_chain(LEAF, &[], &cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("has been revoked"));
+    }
+
+    #[cfg(feature = "post-quantum")]
     #[test]
     fn explicitly_pinned_ca_issued_pq_certificate_is_not_treated_as_self_signed() {
         let cert = include_bytes!("../../../test-data/keys/ml-dsa/ml-dsa-44-cert.der").to_vec();

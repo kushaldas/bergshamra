@@ -14,8 +14,13 @@
 ### Fixed
 
 - Explicitly trusted CA-issued signing certificates are no longer treated
-  as self-signed certificates. Validity checks and configured CRL checks
-  still apply to directly trusted certificates.
+  as self-signed certificates, including same-name CA key-rollover
+  certificates. Exact pins establish trust without a self-signature;
+  certificate validity checks still apply.
+- CRL revocations now require a matching issuer name and signatures from
+  the key that issued the leaf, with `cRLSign` usage when present. Unrelated,
+  forged, or unverifiable CRLs cannot revoke a signer through serial-number
+  collisions. Supply the issuer certificate when checking a pinned leaf.
 
 ## 0.12.0 [2026-11-09]
 
