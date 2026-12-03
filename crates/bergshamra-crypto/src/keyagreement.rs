@@ -37,13 +37,19 @@ pub fn dh_compute(
 mod tests {
     use super::*;
 
+    fn random_x25519_secret() -> x25519_dalek::StaticSecret {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("OS randomness for X25519 test key");
+        x25519_dalek::StaticSecret::from(bytes)
+    }
+
     #[test]
     fn x25519_roundtrip() {
         // Both parties generate key pairs; shared secret must match
-        let alice_secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
+        let alice_secret = random_x25519_secret();
         let alice_public = x25519_dalek::PublicKey::from(&alice_secret);
 
-        let bob_secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
+        let bob_secret = random_x25519_secret();
         let bob_public = x25519_dalek::PublicKey::from(&bob_secret);
 
         // Alice computes shared secret with Bob's public key
@@ -93,8 +99,8 @@ mod tests {
     #[test]
     fn x25519_deterministic() {
         // Same inputs → same output
-        let alice_secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
-        let bob_secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
+        let alice_secret = random_x25519_secret();
+        let bob_secret = random_x25519_secret();
         let bob_public = x25519_dalek::PublicKey::from(&bob_secret);
 
         let alice_public = x25519_dalek::PublicKey::from(&alice_secret);

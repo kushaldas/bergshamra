@@ -201,7 +201,7 @@ Regression coverage was added for:
 The original security reproducer is:
 
 ```bash
-cargo run -q -p bergshamra -- verify \
+cargo run -q -p bergshamra --features cli -- verify \
   --trusted test-data/keys/cacert.pem \
   raw_keyvalue_signed.xml
 ```
@@ -215,7 +215,7 @@ raw inline KeyInfo key is not trusted when trust anchors are configured
 The compatibility profile remains explicit:
 
 ```bash
-cargo run -q -p bergshamra -- verify \
+cargo run -q -p bergshamra --features cli -- verify \
   --x509-skip-strict-checks \
   --trusted test-data/keys/cacert.pem \
   raw_keyvalue_signed.xml
