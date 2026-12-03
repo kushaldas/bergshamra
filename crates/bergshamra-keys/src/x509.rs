@@ -259,9 +259,13 @@ fn search_verified_chain(
     sig_policy: &SignaturePolicy,
     validation_state: &mut ValidationState,
 ) -> Result<Vec<Certificate>, ChainSearchError> {
-    // `verify_chain` can verify every link and try every matching anchor.
-    // Reserve the conservative upper bound before entering that opaque call.
-    validation_state.consume(chain.len().saturating_add(trust_store.len()))?;
+    // `verify_chain` checks each link and only subject-matching anchors.
+    let last = chain.last().expect("chain always contains the leaf");
+    let matching_anchors = trust_store
+        .certificates()
+        .filter(|anchor| anchor.tbs_certificate.subject == last.tbs_certificate.issuer)
+        .count();
+    validation_state.consume(chain.len().saturating_add(matching_anchors))?;
     let mut last_error = match trust_store.verify_chain(chain, validation_state.validation_time) {
         Ok(_) => return Ok(chain.clone()),
         Err(error) => error,
