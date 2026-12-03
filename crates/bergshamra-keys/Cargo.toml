@@ -42,6 +42,7 @@ rustcrypto = [
 aws-lc = ["kryptering/aws-lc", "bergshamra-crypto/aws-lc", "bergshamra-pkcs12/aws-lc", "tsp-ltv/aws-lc"]
 fips = ["aws-lc", "kryptering/fips", "bergshamra-crypto/fips", "bergshamra-pkcs12/fips", "tsp-ltv/fips"]
 post-quantum = [
+    "tsp-ltv/post-quantum",
     "kryptering/post-quantum",
     "bergshamra-crypto/post-quantum",
 ]

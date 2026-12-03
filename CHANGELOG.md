@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.12.1 [2026-12-03]
+
+### Changed
+
+- Updated tsp-ltv to the published 0.7.0 release from crates.io.
+- The `post-quantum` feature now enables tsp-ltv verification of pure
+  ML-DSA and SLH-DSA/SHA-2 certificates and CRLs.
+- Updated Ed25519 and X25519 to the 3.x Dalek releases, sharing
+  Curve25519 5.1.0, and refreshed compatible transitive dependencies.
+- Bumped all workspace crates and internal dependency requirements to 0.12.1.
+
+### Fixed
+
+- Explicitly trusted CA-issued signing certificates are no longer treated
+  as self-signed certificates, including same-name CA key-rollover
+  certificates. Exact pins establish trust without a self-signature;
+  certificate validity checks still apply.
+- CRL revocations now require a matching issuer name and signatures from
+  the key that issued the leaf, with `cRLSign` usage when present. Unrelated,
+  forged, or unverifiable CRLs cannot revoke a signer through serial-number
+  collisions. Authenticate the issuer certificate against an exact pin or a
+  verified chain before trusting its CRL-signing permissions, preventing
+  forged duplicate issuers from bypassing KeyUsage restrictions. A pinned
+  leaf also needs a trusted issuer or an issuer chain to a trusted anchor.
+
 ## 0.12.0 [2026-11-09]
 
 ### Security
