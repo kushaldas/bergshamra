@@ -13,7 +13,7 @@ enc_expected='--- TOTAL OK: 700; OK (percent): 99; TOTAL FAILED: 0; TOTAL SKIPPE
 
 # XMLSEC compatibility is a contract of Bergshamra's default RustCrypto
 # configuration. Alternate providers have focused capability and policy tests.
-cargo build --locked --release
+cargo build --locked --release --features cli
 export BERGSHAMRA="$root/target/release/bergshamra"
 
 run_suite() {
