@@ -45,8 +45,10 @@ pub struct CertValidationConfig<'a> {
     pub untrusted_certs: &'a [Vec<u8>],
     /// Optional CRLs (DER-encoded). Only direct, issuer-authenticated CRLs
     /// affect revocation; unrelated or unverifiable CRLs are ignored.
-    /// Supply the issuing certificate among the trusted, untrusted, or
-    /// additional certificates when pinning a CA-issued leaf.
+    /// The issuer certificate must be exactly trusted or chain to a trusted
+    /// anchor before its CRL-signing permissions are used. Pinning the leaf
+    /// alone does not authenticate an issuer supplied in untrusted or
+    /// additional certificates.
     pub crls: &'a [Vec<u8>],
     /// Override verification time (format: "YYYY-MM-DD+HH:MM:SS").
     pub verification_time: Option<&'a str>,
@@ -127,6 +129,7 @@ pub fn validate_cert_chain(
                 &pool,
                 &trust_store,
                 &sig_policy,
+                validation_time,
             )?;
         }
         return Ok(());
@@ -154,6 +157,7 @@ pub fn validate_cert_chain(
             &pool,
             &trust_store,
             &sig_policy,
+            validation_time,
         )?;
     }
 
@@ -250,11 +254,13 @@ fn check_crls(
     pool: &[Certificate],
     trust_store: &TrustStore,
     sig_policy: &SignaturePolicy,
+    validation_time: Option<der::DateTime>,
 ) -> Result<(), Error> {
     use x509_cert::crl::CertificateList;
 
     let leaf_serial = &leaf.tbs_certificate.serial_number;
     let verif_time = resolve_verification_time(verification_time_str)?;
+    let anchor_subjects = trust_anchor_subjects(trust_store);
 
     for crl_der in crls {
         let crl = CertificateList::from_der(crl_der)
@@ -308,6 +314,33 @@ fn check_crls(
             // Names alone are insufficient, including during CA key rollover.
             if verify_certificate_signature_with_policy(leaf, issuer, sig_policy).is_err() {
                 return false;
+            }
+            // Verifying the leaf authenticates only this key, not the issuer's
+            // certificate fields. An untrusted duplicate can copy the key and
+            // alter KeyUsage. Authenticate the entire issuer certificate before
+            // relying on its permissions; an exact anchor is trusted out of band.
+            let Ok(issuer_der) = issuer.to_der() else {
+                return false;
+            };
+            if trust_store.contains_der(&issuer_der) {
+                if let Some(time) = validation_time {
+                    if check_cert_time_validity(issuer, &time).is_err() {
+                        return false;
+                    }
+                }
+            } else {
+                let Ok(chain) = build_chain_from_pool_with_policy(
+                    issuer,
+                    pool,
+                    &anchor_subjects,
+                    None,
+                    sig_policy,
+                ) else {
+                    return false;
+                };
+                if trust_store.verify_chain(&chain, validation_time).is_err() {
+                    return false;
+                }
             }
             match issuer
                 .tbs_certificate
@@ -454,22 +487,70 @@ mod tests {
     }
 
     #[test]
-    fn pinned_leaf_crl_requires_issuer_from_pool_or_trust_store() {
+    fn pinned_leaf_alone_does_not_authenticate_an_untrusted_issuer() {
         let anchors = [LEAF.to_vec()];
         let crls = [CRL.to_vec()];
         let mut cfg = config(&anchors);
         cfg.crls = &crls;
         validate_cert_chain(LEAF, &[], &cfg).unwrap();
         let issuers = [ROOT.to_vec()];
-        let err = validate_cert_chain(LEAF, &issuers, &cfg).unwrap_err();
-        assert!(err.to_string().contains("has been revoked"));
+        validate_cert_chain(LEAF, &issuers, &cfg).unwrap();
         cfg.untrusted_certs = &issuers;
+        validate_cert_chain(LEAF, &[], &cfg).unwrap();
+
+        let trusted_issuers = [LEAF.to_vec(), ROOT.to_vec()];
+        cfg.trusted_certs = &trusted_issuers;
         let err = validate_cert_chain(LEAF, &[], &cfg).unwrap_err();
         assert!(err.to_string().contains("has been revoked"));
     }
 
     #[test]
-    fn crl_issuer_must_be_authorized_to_sign_crls() {
+    fn crl_issuer_from_pool_must_have_an_authenticated_certificate() {
+        let intermediate_der = include_bytes!("../tests/data/x509/intermediate.der");
+        let leaf = include_bytes!("../tests/data/x509/intermediate-leaf.der");
+        let crls = [include_bytes!("../tests/data/x509/intermediate.crl.der").to_vec()];
+        let intermediate = Certificate::from_der(intermediate_der).unwrap();
+        let root = Certificate::from_der(ROOT).unwrap();
+        verify_certificate_signature_with_policy(&intermediate, &root, &cert_signature_policy())
+            .unwrap();
+        let issuers = [intermediate_der.to_vec()];
+        for pinned in [true, false] {
+            let mut anchors = vec![ROOT.to_vec()];
+            if pinned {
+                anchors.push(leaf.to_vec());
+            }
+            for from_xml in [true, false] {
+                let mut cfg = config(&anchors);
+                let additional = if from_xml {
+                    issuers.as_slice()
+                } else {
+                    cfg.untrusted_certs = &issuers;
+                    &[]
+                };
+                validate_cert_chain(leaf, additional, &cfg).unwrap();
+                cfg.crls = &crls;
+                let err = validate_cert_chain(leaf, additional, &cfg).unwrap_err();
+                assert!(err.to_string().contains("has been revoked"), "{err}");
+            }
+        }
+        // Changing a field outside the SPKI leaves both the leaf and CRL
+        // signatures valid, but invalidates the issuer certificate's signature.
+        let mut forged = intermediate;
+        forged.tbs_certificate.serial_number = x509_cert::serial_number::SerialNumber::from(99u32);
+        assert!(
+            verify_certificate_signature_with_policy(&forged, &root, &cert_signature_policy())
+                .is_err()
+        );
+        let untrusted = [forged.to_der().unwrap()];
+        let anchors = [ROOT.to_vec(), leaf.to_vec()];
+        let mut cfg = config(&anchors);
+        cfg.crls = &crls;
+        validate_cert_chain(leaf, &untrusted, &cfg).unwrap();
+        cfg.untrusted_certs = &untrusted;
+        validate_cert_chain(leaf, &[], &cfg).unwrap();
+    }
+
+    fn issuer_without_crl_sign() -> Certificate {
         use der::asn1::OctetString;
         use x509_cert::ext::pkix::{KeyUsage, KeyUsages};
         let mut issuer = Certificate::from_der(ROOT).unwrap();
@@ -483,11 +564,63 @@ mod tests {
             .find(|ext| ext.extn_id.to_string() == "2.5.29.15")
             .unwrap();
         ext.extn_value = OctetString::new(usage.to_der().unwrap()).unwrap();
+        issuer
+    }
+
+    #[test]
+    fn crl_issuer_must_be_authorized_to_sign_crls() {
+        let issuer = issuer_without_crl_sign();
         let anchors = [LEAF.to_vec(), issuer.to_der().unwrap()];
         let crls = [CRL.to_vec()];
         let mut cfg = config(&anchors);
         cfg.crls = &crls;
         validate_cert_chain(LEAF, &[], &cfg).unwrap();
+    }
+
+    #[test]
+    fn forged_duplicate_cannot_override_trusted_issuer_key_usage() {
+        use der::asn1::OctetString;
+        use x509_cert::ext::pkix::{KeyUsage, KeyUsages};
+
+        let issuer = issuer_without_crl_sign();
+        let anchors = [LEAF.to_vec(), issuer.to_der().unwrap()];
+        let crls = [CRL.to_vec()];
+        for remove_usage in [true, false] {
+            let mut forged = issuer.clone();
+            let extensions = forged.tbs_certificate.extensions.as_mut().unwrap();
+            if remove_usage {
+                extensions.retain(|ext| ext.extn_id.to_string() != "2.5.29.15");
+            } else {
+                let usage = KeyUsage(KeyUsages::CRLSign.into());
+                let ext = extensions
+                    .iter_mut()
+                    .find(|ext| ext.extn_id.to_string() == "2.5.29.15")
+                    .unwrap();
+                ext.extn_value = OctetString::new(usage.to_der().unwrap()).unwrap();
+            }
+            // Names and keys still match, but the attacker cannot re-sign the
+            // changed permissions using the real issuer's private key.
+            assert_eq!(
+                forged.tbs_certificate.subject,
+                issuer.tbs_certificate.subject
+            );
+            assert_eq!(
+                forged.tbs_certificate.subject_public_key_info,
+                issuer.tbs_certificate.subject_public_key_info
+            );
+            assert!(verify_certificate_signature_with_policy(
+                &forged,
+                &issuer,
+                &cert_signature_policy()
+            )
+            .is_err());
+            let extra = [forged.to_der().unwrap()];
+            let mut cfg = config(&anchors);
+            cfg.crls = &crls;
+            validate_cert_chain(LEAF, &extra, &cfg).unwrap();
+            cfg.untrusted_certs = &extra;
+            validate_cert_chain(LEAF, &[], &cfg).unwrap();
+        }
     }
 
     #[test]

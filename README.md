@@ -379,8 +379,11 @@ including same-name CA rollover certificates signed by the previous key.
 Certificate validity checks still apply. Optional CRLs affect revocation only
 when their issuer name matches and an issuer key verifies both the leaf
 certificate and the CRL signature; the issuer's key usage must allow CRL signing
-when specified. Supply that issuer certificate in the trusted certificates,
-untrusted intermediates, or additional certificates for a pinned CA-issued leaf.
+when specified. The entire issuer certificate must be exactly trusted or verify
+through a certificate chain to a trusted anchor before its permissions are used.
+For a pinned CA-issued leaf, also trust its issuer or supply the issuer and any
+intermediates together with a trusted anchor. Pinning the leaf alone does not
+authenticate the issuer's certificate fields.
 Unrelated or unverifiable CRLs and unsupported scoped, delta, or indirect CRLs
 are ignored. This optional check does not establish complete revocation coverage
 or enforce CRL freshness; revocation dates still respect the verification time.

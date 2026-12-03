@@ -20,7 +20,10 @@
 - CRL revocations now require a matching issuer name and signatures from
   the key that issued the leaf, with `cRLSign` usage when present. Unrelated,
   forged, or unverifiable CRLs cannot revoke a signer through serial-number
-  collisions. Supply the issuer certificate when checking a pinned leaf.
+  collisions. Authenticate the issuer certificate against an exact pin or a
+  verified chain before trusting its CRL-signing permissions, preventing
+  forged duplicate issuers from bypassing KeyUsage restrictions. A pinned
+  leaf also needs a trusted issuer or an issuer chain to a trusted anchor.
 
 ## 0.12.0 [2026-11-09]
 
