@@ -11,9 +11,15 @@ description = "Bergshamra XML Security library with selectable cryptographic pro
 [[bin]]
 name = "bergshamra"
 path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "dsig_debug"
+required-features = ["cli"]
 
 [features]
 default = ["rustcrypto", "legacy-algorithms", "post-quantum", "pkcs11"]
+cli = ["dep:clap"]
 rustcrypto = ["bergshamra-crypto/rustcrypto", "bergshamra-keys/rustcrypto", "bergshamra-transforms/rustcrypto", "bergshamra-dsig/rustcrypto", "bergshamra-enc/rustcrypto", "kryptering/rustcrypto"]
 aws-lc = ["bergshamra-crypto/aws-lc", "bergshamra-keys/aws-lc", "bergshamra-transforms/aws-lc", "bergshamra-dsig/aws-lc", "bergshamra-enc/aws-lc", "kryptering/aws-lc"]
 fips = ["aws-lc", "bergshamra-crypto/fips", "bergshamra-keys/fips", "bergshamra-transforms/fips", "bergshamra-dsig/fips", "bergshamra-enc/fips", "kryptering/fips"]
@@ -33,7 +39,7 @@ bergshamra-keys.workspace = true
 bergshamra-transforms.workspace = true
 bergshamra-dsig.workspace = true
 bergshamra-enc.workspace = true
-clap.workspace = true
+clap = { workspace = true, optional = true }
 base64.workspace = true
 uppsala.workspace = true
 kryptering.workspace = true

@@ -127,7 +127,7 @@ Accepted.
 
 The CLI-scoped implementation was validated with:
 
-- `cargo test -p bergshamra --bin bergshamra`
+- `cargo test -p bergshamra --features cli --bin bergshamra`
 - `cargo test -p bergshamra-dsig --lib`
 - `just test-dsig`
 

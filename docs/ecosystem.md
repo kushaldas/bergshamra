@@ -1,6 +1,6 @@
 # Dependency ecosystem status
 
-Last reviewed: 2026-11-09. The workspace continues to require Rust 1.88.
+Last reviewed: 2026-12-03. The workspace continues to require Rust 1.88.
 
 ## Updates applied
 
@@ -55,6 +55,39 @@ web-sys            0.3.106 -> 0.3.107
 The wasm-bindgen macro, macro-support, and shared crates moved to 0.2.130 too.
 ML-DSA 0.1.2 now also brings sha3 0.12; Kryptering retains sha3 0.11 internally.
 
+## 2026-12-03 dependency-generation consolidation
+
+Bergshamra's DSA and encrypted-PKCS#8 paths moved onto the same current
+RustCrypto trait generation already used by RSA, the EC curves, Ed25519 and
+Kryptering:
+
+| Dependency family | Previous | Current |
+| --- | --- | --- |
+| DSA | dsa 0.6 | dsa 0.7 |
+| Digest traits | digest 0.10 | digest 0.11 |
+| Cipher traits | cipher 0.4 | cipher 0.5 |
+| Signature traits | signature 2 | signature 3 |
+| PKCS#8 | pkcs8 0.10 plus a `pkcs8-pq` 0.11 alias | pkcs8 0.11 |
+| Randomness traits | rand_core 0.6 | rand_core 0.10 for cryptographic consumers |
+
+The migration removed the old AES, CBC, DES, HMAC, PBKDF2, SHA-1, SHA-2,
+num-bigint-dig and rand branches that were retained only by DSA 0.6 and
+PKCS#8 0.10. Test-only X25519 key generation now uses `getrandom` directly,
+so rand 0.8 is no longer a direct development dependency. Unused historical
+primitive declarations were removed from `[workspace.dependencies]`.
+
+DSA XML CryptoBinary serialization now trims the public `crypto-bigint`
+values explicitly, preserving the required minimal unsigned big-endian
+encoding. DSA private and public key decoding, encrypted PKCS#8 decryption,
+and post-quantum imports now all use PKCS#8 0.11.
+
+`cargo update` also advanced rustls 0.23.47 to 0.23.48 within the existing
+version requirement.
+
+Clap is now optional behind the `bergshamra/cli` feature. The binary and its
+CLI integration test declare that feature as required, so ordinary library
+builds no longer resolve or compile Clap. CLI builds use `--features cli`.
+
 ## RSA 0.10 migration
 
 Kryptering 0.7.1 replaces its exact RSA prerelease pin with `rsa = "0.10"`.
@@ -64,8 +97,8 @@ the direct upgrade also removed RSA 0.9.10 and PKCS#1 0.7.5 from Cargo.lock.
 There is now one RSA implementation in the lockfile.
 
 RSA imports and exports use PKCS#8 0.11 / SPKI 0.8 traits alongside the EC
-curves. Encrypted PEM is decrypted once using the existing PKCS#8 0.10
-legacy PBES2 support, then parsed using each algorithm's decoding traits.
+curves. Encrypted PEM is decrypted once using PKCS#8 0.11, then parsed using
+each algorithm's decoding traits.
 RSA public components now use crypto-bigint's trimmed big-endian encoding to
 preserve XML CryptoBinary's minimal unsigned encoding (including `AQAB` for
 exponent 65537). A regression test covers this representation change.
@@ -84,44 +117,53 @@ Both advisory exceptions were removed from `.cargo/audit.toml`:
 - [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html):
   patched by RSA >= 0.10.0. No affected RSA version remains.
 - [RUSTSEC-2026-0097](https://rustsec.org/advisories/RUSTSEC-2026-0097.html):
-  fixed in rand >= 0.8.6 on the 0.8 line and >= 0.9.3 on the 0.9 line.
-  The lockfile already contains patched rand 0.8.8 and 0.9.5; migrating all
-  rand consumers to 0.10 is not necessary to resolve this advisory.
+  fixed in rand >= 0.9.3 on the retained 0.9 line. The lockfile contains
+  rand 0.9.5 through num-bigint-dig; rand 0.8 is no longer present.
 
-`cargo audit --deny warnings` passes without ignored advisories against
-RustSec database commit `899077d9d471b9fd3dbf4b2faea8ef26e83692e8`
-(2026-11-09; 1,429 advisories). This describes the resolved lockfile;
-downstream applications should update and audit their own lockfiles too.
+`cargo audit --deny warnings` passes without ignored advisories as of
+2026-12-03 (269 packages and 1,597 advisories). This describes the resolved
+lockfile; downstream applications should update and audit their own lockfiles
+too.
 
-## Retained crypto versions
+## Remaining duplicate generations
 
-`cargo outdated --depth 1` still only reports PKCS#8 0.10.2 versus 0.11.0 and
-misreports the `pkcs8-pq` alias. Registry manifests provide the coupling map:
+No `digest 0.10`, `cipher 0.4`, `signature 2`, DSA 0.6, PKCS#8 0.10 or rand
+0.8 package remains in the resolved workspace. The remaining duplicates have
+separate upstream boundaries:
 
-| Consumer | Verified requirements | Reason retained |
+| Family | Resolved versions | Current boundary |
 | --- | --- | --- |
-| rsa 0.10.0 | digest 0.11, rand_core 0.10, signature 3, pkcs1 0.8, pkcs8 0.11, spki 0.8 | Upgraded with its import/export and RNG call sites |
-| kryptering 0.7.1 | rsa 0.10, digest 0.11, signature 3 | Accepts stable RSA |
-| dsa 0.6.3 | digest 0.10, signature 2, pkcs8 0.10, num-bigint-dig 0.8 | Separate byte-serialized import stack; no shared RSA crypto traits |
-| ed25519-dalek 2.2.0 | rand_core 0.6, signature 2, sha2 0.10 | Separate byte-serialized import stack |
-| x25519-dalek 2.0.1 | rand_core 0.6 | Existing test RNGs remain compatible with rand 0.8 |
-| tsp-ltv 0.6.1 | der 0.7, spki 0.7, x509-cert 0.2 | Exchanges certificate types directly with Bergshamra |
-| pkcs8 0.10.2 | der 0.7, spki 0.7 | Legacy PBES2 decrypt support and DSA decoding |
-| aes 0.9.2 (transitive) | Latest 0.9.4 requires Rust 1.89 | Preserve workspace Rust 1.88 MSRV |
+| DER/SPKI | der 0.7/0.8, spki 0.7/0.8, const-oid 0.9/0.10, pem-rfc7468 0.7/1.0 | tsp-ltv 0.7 uses cms 0.2 and x509-cert 0.2; these certificate types cross the Bergshamra API boundary |
+| Base64 | 0.22/0.23 | tsp-ltv 0.7 retains base64 0.22 |
+| SHA-3 | 0.11/0.12 | Kryptering uses 0.11 while ML-DSA 0.1.2 uses 0.12 |
+| RNG plumbing | rand_core 0.9/0.10 and getrandom 0.3/0.4 | num-bigint-dig 0.9 retains rand 0.9; cryptographic consumers use rand_core/getrandom 0.10/0.4 |
+| Proc-macro parser | syn 2/3 | current derive crates are split across the two supported Syn generations |
 
-The RSA trait migration is complete at all RSA call sites. Other algorithms
-exchange byte arrays/DER with Kryptering and do not need to move together with
-RSA. In particular, keeping DSA and Ed25519 on their existing stack avoids
-unrelated source changes without retaining affected RSA or rand versions.
-A future DSA/Ed25519 migration must move their signature, digest and RNG
-consumers together. A tsp-ltv release adopting x509-cert 0.3 / der 0.8 /
-spki 0.8 is still required before migrating shared certificate types.
+The ASN.1 branch cannot be completed in Bergshamra alone. `cms 0.3.0-rc.2`
+has adopted der 0.8, spki 0.8 and x509-cert 0.3, but no stable CMS 0.3
+release exists yet. The safe completion point is a tsp-ltv release based on a
+stable CMS 0.3 and x509-cert 0.3; Bergshamra can then migrate all shared
+certificate types in one change.
 
-The optional `pkcs8-pq` alias resolves to PKCS#8 0.11 and also supplies the PQ
-import stack. Direct pem-rfc7468 1.0 exchanges only labels and byte vectors;
-the older DER stack still brings pem-rfc7468 0.7 internally.
-Unused historical primitive declarations in the root manifest do not determine
-resolved primitive versions; Kryptering owns those dependencies.
+## Verification of the 2026-12-03 consolidation
+
+- `cargo check --workspace` passed with Clap absent from the default normal
+  dependency graph.
+- `cargo check -p bergshamra --features cli --all-targets` passed and included
+  clap, clap_builder and clap_derive.
+- `cargo test --locked --workspace --lib`: 236 passed.
+- `cargo test --locked -p bergshamra --features cli --test dsig_debug`: one
+  passed.
+- AWS-LC library matrix (`--no-default-features --features
+  aws-lc,legacy-algorithms,pkcs11`): 202 passed, and its normal dependency
+  graph contains no RustCrypto primitive implementation.
+- Default, CLI and AWS-LC Clippy checks passed with `-D warnings`.
+- `cargo +1.88.0 check --locked --workspace` passed.
+- `cargo fmt --all -- --check`, `git diff --check`, and
+  `cargo audit --deny warnings` passed; the audit scanned 269 dependencies
+  against 1,597 advisories.
+- Dependency-tree assertions confirmed the old crypto generations listed
+  above are absent.
 
 ## Verification of the RSA migration
 

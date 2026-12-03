@@ -4,10 +4,8 @@
 
 use crate::key::{InternalKeyData as KeyData, Key, KeyUsage};
 use bergshamra_core::Error;
-// RSA 0.10 and the EC 0.14 curves implement pkcs8 0.11 / spki 0.8
-// decoding traits. DSA still implements pkcs8 0.10 / spki 0.7, imported
-// where used. Keep the 0.11 traits in scope
-// anonymously so each call resolves to the version its type implements.
+// RSA, DSA, Ed25519 and the EC 0.14 curves implement the PKCS#8 0.11 / SPKI
+// 0.8 decoding traits re-exported by p256.
 use p256::pkcs8::{DecodePrivateKey as _, DecodePublicKey as _};
 
 /// Load an RSA private key from PEM data.
@@ -260,12 +258,12 @@ pub fn load_pkcs12(data: &[u8], password: &str) -> Result<Key, Error> {
 /// Decrypts once and parses the plaintext PKCS#8
 /// (RSA, EC P-256/P-384/P-521, DSA and other key types).
 fn load_encrypted_pem(pem_data: &[u8], password: &str) -> Result<Key, Error> {
-    // Decrypt with pkcs8 0.10 to retain legacy PBES2 support, then parse
+    // Decrypt with PKCS#8 0.11, then parse
     // plaintext DER with each algorithm's own PKCS#8 traits.
     {
         if let Ok((_label, der_bytes)) = pem_rfc7468::decode_vec(pem_data) {
             use pkcs8::der::Decode;
-            if let Ok(enc_pki) = pkcs8::EncryptedPrivateKeyInfo::from_der(&der_bytes) {
+            if let Ok(enc_pki) = pkcs8::EncryptedPrivateKeyInfoRef::from_der(&der_bytes) {
                 if let Ok(der_doc) = enc_pki.decrypt(password) {
                     if let Ok(key) = load_private_key_pkcs8_der(der_doc.as_bytes()) {
                         return Ok(key);
@@ -502,7 +500,7 @@ pub fn load_x509_cert_der(data: &[u8]) -> Result<Key, Error> {
     // Try DSA
     {
         use pkcs8::der::Decode;
-        if let Ok(spki_ref) = spki::SubjectPublicKeyInfoRef::from_der(&spki_der) {
+        if let Ok(spki_ref) = pkcs8::SubjectPublicKeyInfoRef::from_der(&spki_der) {
             if let Ok(vk) = dsa::VerifyingKey::try_from(spki_ref) {
                 let mut key = Key::new(
                     KeyData::Dsa {
@@ -590,7 +588,7 @@ pub fn load_spki_der(spki_der: &[u8]) -> Result<Key, Error> {
     // Try DSA
     {
         use pkcs8::der::Decode;
-        if let Ok(spki_ref) = spki::SubjectPublicKeyInfoRef::from_der(spki_der) {
+        if let Ok(spki_ref) = pkcs8::SubjectPublicKeyInfoRef::from_der(spki_der) {
             if let Ok(vk) = dsa::VerifyingKey::try_from(spki_ref) {
                 return Ok(Key::new(
                     KeyData::Dsa {
@@ -917,8 +915,8 @@ fn parse_asn1_integer(data: &[u8]) -> Result<(Vec<u8>, &[u8]), Error> {
 pub fn try_load_pq_private_key(der: &[u8]) -> Option<Key> {
     use bergshamra_crypto::sign::PqAlgorithm;
     use ml_dsa::signature::Keypair;
-    use pkcs8_pq::spki::EncodePublicKey;
-    use pkcs8_pq::DecodePrivateKey;
+    use pkcs8::spki::EncodePublicKey;
+    use pkcs8::DecodePrivateKey;
 
     // First try the standard from_pkcs8_der (works if key is in RustCrypto format)
     macro_rules! try_standard {
@@ -966,8 +964,8 @@ pub fn try_load_pq_private_key(der: &[u8]) -> Option<Key> {
 
     // Standard parsing failed. Try OpenSSL format where the private key content
     // is wrapped in SEQUENCE { OCTET STRING(seed/key), [OCTET STRING(expanded)] }.
-    use pkcs8_pq::der::Decode;
-    let pki = pkcs8_pq::PrivateKeyInfoRef::from_der(der).ok()?;
+    use pkcs8::der::Decode;
+    let pki = pkcs8::PrivateKeyInfoRef::from_der(der).ok()?;
     let oid = pki.algorithm.oid;
     let pk_bytes = pki.private_key.as_bytes();
 
@@ -1120,7 +1118,7 @@ fn parse_asn1_length(data: &[u8]) -> Option<(usize, &[u8])> {
 #[cfg(all(feature = "post-quantum", feature = "rustcrypto"))]
 pub fn try_load_pq_public_key(spki_der: &[u8]) -> Option<Key> {
     use bergshamra_crypto::sign::PqAlgorithm;
-    use pkcs8_pq::spki::DecodePublicKey;
+    use pkcs8::spki::DecodePublicKey;
 
     macro_rules! try_ml_dsa {
         ($paramset:ty, $algo:expr) => {
@@ -1180,6 +1178,12 @@ pub fn try_load_pq_public_key(_spki_der: &[u8]) -> Option<Key> {
 mod tests {
     use super::*;
 
+    fn random_x25519_secret() -> x25519_dalek::StaticSecret {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("OS randomness for X25519 test key");
+        x25519_dalek::StaticSecret::from(bytes)
+    }
+
     /// RSA 0.10 stores integers at limb precision; CryptoBinary must strip
     /// that padding, especially for the usual three-byte exponent 65537.
     #[test]
@@ -1203,6 +1207,42 @@ mod tests {
             .expect("base64 modulus");
         assert_eq!(modulus.len(), 256);
         assert_ne!(modulus[0], 0);
+    }
+
+    #[test]
+    fn test_dsa_pkcs8_and_spki_roundtrip_into_provider() {
+        let fixture_dir = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test-data/keys/dsa"
+        ));
+        let private_pem = std::fs::read(fixture_dir.join("dsa-2048-key.p8-pem"))
+            .expect("read encrypted DSA PKCS#8 fixture");
+        let public_der =
+            std::fs::read(fixture_dir.join("dsa-2048-pubkey.der")).expect("read DSA SPKI fixture");
+
+        let private = load_pem_auto(&private_pem, Some("secret123")).expect("load DSA PKCS#8");
+        assert_eq!(private.data.algorithm(), kryptering::KeyAlgorithm::Dsa);
+        assert!(private.has_private_key());
+        assert!(private
+            .software_key()
+            .expect("import DSA private key into provider")
+            .is_some());
+
+        let public = load_spki_der(&public_der).expect("load DSA SPKI");
+        assert_eq!(public.data.algorithm(), kryptering::KeyAlgorithm::Dsa);
+        assert!(!public.has_private_key());
+        assert!(public
+            .software_key()
+            .expect("import DSA public key into provider")
+            .is_some());
+
+        let xml = public
+            .data
+            .to_key_value_xml("")
+            .expect("serialize DSA KeyValue");
+        for element in ["DSAKeyValue", "<P>", "<Q>", "<G>", "<Y>"] {
+            assert!(xml.contains(element), "missing {element} in {xml}");
+        }
     }
 
     #[test]
@@ -1240,7 +1280,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// Encrypted EC PKCS#8 is decrypted with pkcs8 0.10 and the plaintext is
+    /// Encrypted EC PKCS#8 is decrypted with PKCS#8 0.11 and the plaintext is
     /// decoded by the 0.14 curve crates; the result must match the same key
     /// loaded from its unencrypted PEM.
     #[test]
@@ -1497,7 +1537,7 @@ mod tests {
     #[test]
     fn test_load_x25519_private_raw() {
         // Generate a random X25519 key and load it
-        let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
+        let secret = random_x25519_secret();
         let expected_public = x25519_dalek::PublicKey::from(&secret);
 
         let key = load_x25519_private_raw(secret.as_bytes()).expect("load X25519 private");
@@ -1515,7 +1555,7 @@ mod tests {
 
     #[test]
     fn test_load_x25519_public_raw() {
-        let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
+        let secret = random_x25519_secret();
         let public = x25519_dalek::PublicKey::from(&secret);
 
         let key = load_x25519_public_raw(public.as_bytes()).expect("load X25519 public");
@@ -1546,7 +1586,7 @@ mod tests {
     #[test]
     fn test_x25519_key_value_xml() {
         // Verify to_key_value_xml produces correct ECKeyValue with X25519 NamedCurve
-        let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
+        let secret = random_x25519_secret();
         let key = load_x25519_private_raw(secret.as_bytes()).expect("load X25519 private");
         let xml = key
             .data
@@ -1573,7 +1613,7 @@ mod tests {
         let mut mgr = KeysManager::new();
         assert!(mgr.find_x25519().is_none());
 
-        let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
+        let secret = random_x25519_secret();
         let key = load_x25519_private_raw(secret.as_bytes()).expect("load X25519 private");
         mgr.add_key(key);
 

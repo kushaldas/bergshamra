@@ -1,6 +1,6 @@
 # ADR 0003 — Choice of CSPRNG for signing paths
 
-**Status:** Accepted
+**Status:** Superseded
 **Date:** 2026-04-23
 **Deciders:** Kushal Das
 **Supersedes:** —
@@ -8,13 +8,13 @@
 
 ---
 
-## Update (2026-11-09)
+## Update (2026-12-03)
 
-Document signing now delegates to Kryptering. With Kryptering 0.7.1 and RSA
-0.10, RSA uses rand_core 0.10, as does the ML-DSA provider path. Bergshamra's
-RSA test and benchmark key generation uses `getrandom::SysRng` as well.
-The historical split described below is no longer required for RSA;
-rand 0.8 remains for the separate DSA/Ed25519/X25519 import/test stack.
+Document signing now delegates to Kryptering. RSA 0.10, DSA 0.7, Ed25519 3,
+the EC 0.14 curves, and the post-quantum provider paths all use the current
+RustCrypto trait generation. Test-only X25519 key generation uses `getrandom`
+directly, and rand 0.8 / rand_core 0.6 have left the workspace. The historical
+split and fallback decision recorded below no longer apply.
 
 ## Context
 

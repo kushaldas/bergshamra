@@ -60,7 +60,8 @@ and `pkcs11`, preserving the 0.7 software/PQ/HSM surface. Select alternate
 document providers with `--no-default-features`:
 
 ```bash
-cargo build
+cargo build                                      # Library workspace, without the CLI
+cargo build -p bergshamra --features cli         # Include the bergshamra binary
 cargo build --no-default-features --features aws-lc,legacy-algorithms,pkcs11
 ```
 
@@ -124,18 +125,18 @@ original fixture behavior.
 | `bergshamra-transforms` | Transform pipeline (base64, enveloped, XPath, XSLT, URI handling) |
 | `bergshamra-dsig` | XML Digital Signature verification and creation |
 | `bergshamra-enc` | XML Encryption and decryption |
-| `bergshamra` | CLI binary and re-exports |
+| `bergshamra` | Library facade and re-exports; optional `cli` feature |
 
 Dependency flow: `core → xml → c14n → crypto → keys → transforms → dsig/enc → bergshamra`
 
 ## Build & test
 
 ```bash
-cargo build                    # Default RustCrypto build
-cargo build --release          # Release build (needed for integration tests)
-cargo test                     # Run all unit tests
-cargo clippy --workspace       # Lint
-cargo fmt --all -- --check     # Check formatting
+cargo build                              # Default RustCrypto library build
+cargo build --release --features cli     # CLI build needed for integration tests
+cargo test --features cli                # Unit and CLI tests
+cargo clippy --workspace                 # Lint library targets
+cargo fmt --all -- --check               # Check formatting
 ```
 
 ### Integration tests (xmlsec test suite)
@@ -153,6 +154,9 @@ bash test-data/testrun.sh test-data/testDSig.sh openssl \
 ```
 
 ## CLI usage
+
+The binary is opt-in so library builds do not compile Clap. Build it with
+`cargo build --release --features cli`.
 
 ```bash
 # Verify a signed document

@@ -64,46 +64,28 @@ bergshamra-pkcs12 = { version = "0.12.2", path = "crates/bergshamra-pkcs12", def
 uppsala = "0.12.1"
 
 # Cryptography (RustCrypto ecosystem)
-sha1 = { version = "0.10", features = ["oid"] }
-sha2 = { version = "0.10", features = ["oid"] }
-sha3 = { version = "0.10", features = ["oid"] }
-md-5 = { version = "0.10", features = ["oid"] }
-ripemd = { version = "0.1", features = ["oid"] }
-hmac = "0.12"
-digest = "0.10"
 rsa = "0.10"
 ecdsa = "0.17"
-dsa = "0.6"
+dsa = "0.7"
 ml-dsa = { version = "0.1.2", features = ["pkcs8", "rand_core"] }
 slh-dsa = "0.2.0-rc.5"
 getrandom = { version = "0.4", features = ["sys_rng"] }
-pkcs8-pq = { package = "pkcs8", version = "0.11.0" }
 const-oid-pq = { package = "const-oid", version = "0.10.2", features = ["db"] }
 p256 = { version = "0.14", features = ["ecdh"] }
 p384 = { version = "0.14", features = ["ecdh"] }
 p521 = { version = "0.14", features = ["ecdh", "pkcs8"] }
-aes = "0.9"
-cbc = "0.2"
-aes-gcm = "0.11"
-des = "0.9"
-aes-kw = "0.3"
 ed25519-dalek = { version = "3", features = ["pkcs8", "rand_core"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 zeroize = "1.8"
-hkdf = "0.12"
-signature = "2"
-rand = "0.8"
 
 # Key formats
 pkcs1 = "0.8"
-pkcs8 = { version = "0.10", features = ["encryption", "3des"] }
+pkcs8 = "0.11"
 spki = "0.7"
 der = "0.7"
 pem-rfc7468 = { version = "1", features = ["alloc"] }
 x509-cert = "0.2"
 yasna = { version = "0.6", features = ["std"] }
-pkcs5 = { version = "0.7", features = ["sha1-insecure"] }
-pbkdf2 = "0.12"
 num-bigint-dig = { version = "0.9", features = ["prime"] }
 num-traits = "0.2"
 

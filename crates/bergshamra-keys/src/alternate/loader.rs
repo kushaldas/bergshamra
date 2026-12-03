@@ -4,7 +4,8 @@
 
 use crate::key::{Key, KeyData, KeyUsage};
 use bergshamra_core::Error;
-use der::{Decode, Encode};
+use der::{Decode as _, Encode};
+use pkcs8::der::Decode as _;
 
 pub fn load_rsa_private_pem(pem_data: &[u8]) -> Result<Key, Error> {
     let der = pem_der(pem_data, "PRIVATE KEY")?;
@@ -74,9 +75,9 @@ pub fn load_des3_key(data: &[u8]) -> Result<Key, Error> {
 }
 
 fn load_private_key_pkcs8_der(der: &[u8]) -> Result<Key, Error> {
-    let info = pkcs8::PrivateKeyInfo::from_der(der)
+    let info = pkcs8::PrivateKeyInfoRef::from_der(der)
         .map_err(|err| Error::Key(format!("invalid PKCS#8 private key: {err}")))?;
-    let algorithm = key_algorithm(&info.algorithm)?;
+    let algorithm = key_algorithm_pkcs8(&info.algorithm)?;
     load_private_key_pkcs8_der_for(der, algorithm)
 }
 
@@ -84,9 +85,9 @@ fn load_private_key_pkcs8_der_for(
     der: &[u8],
     expected: kryptering::KeyAlgorithm,
 ) -> Result<Key, Error> {
-    let info = pkcs8::PrivateKeyInfo::from_der(der)
+    let info = pkcs8::PrivateKeyInfoRef::from_der(der)
         .map_err(|err| Error::Key(format!("invalid PKCS#8 private key: {err}")))?;
-    let actual = key_algorithm(&info.algorithm)?;
+    let actual = key_algorithm_pkcs8(&info.algorithm)?;
     if actual != expected {
         return Err(Error::Key(format!(
             "expected {expected:?} PKCS#8 key, found {actual:?}"
@@ -189,14 +190,14 @@ pub fn load_x509_cert_der(data: &[u8]) -> Result<Key, Error> {
 pub fn load_spki_der(spki_der: &[u8]) -> Result<Key, Error> {
     let spki = spki::SubjectPublicKeyInfoRef::from_der(spki_der)
         .map_err(|err| Error::Key(format!("invalid SPKI public key: {err}")))?;
-    let algorithm = key_algorithm(&spki.algorithm)?;
+    let algorithm = key_algorithm_spki(&spki.algorithm)?;
     load_spki_der_for(spki_der, algorithm)
 }
 
 fn load_spki_der_for(der: &[u8], expected: kryptering::KeyAlgorithm) -> Result<Key, Error> {
     let spki = spki::SubjectPublicKeyInfoRef::from_der(der)
         .map_err(|err| Error::Key(format!("invalid SPKI public key: {err}")))?;
-    let actual = key_algorithm(&spki.algorithm)?;
+    let actual = key_algorithm_spki(&spki.algorithm)?;
     if actual != expected {
         return Err(Error::Key(format!(
             "expected {expected:?} SPKI key, found {actual:?}"
@@ -249,20 +250,11 @@ fn pem_der(pem_data: &[u8], expected_label: &str) -> Result<Vec<u8>, Error> {
     Ok(der)
 }
 
-fn key_algorithm(
+fn key_algorithm_spki(
     algorithm: &spki::AlgorithmIdentifierRef<'_>,
 ) -> Result<kryptering::KeyAlgorithm, Error> {
-    let oid = algorithm.oid;
-    if oid == der::oid::db::rfc5912::RSA_ENCRYPTION || oid == der::oid::db::rfc5912::ID_RSASSA_PSS {
-        return Ok(kryptering::KeyAlgorithm::Rsa);
-    }
-    if oid == der::oid::db::rfc5912::ID_DSA {
-        return Ok(kryptering::KeyAlgorithm::Dsa);
-    }
-    if oid == der::oid::db::rfc8410::ID_ED_25519 {
-        return Ok(kryptering::KeyAlgorithm::Ed25519);
-    }
-    if oid == der::oid::db::rfc5912::ID_EC_PUBLIC_KEY {
+    let oid = algorithm.oid.to_string();
+    let curve = if oid == "1.2.840.10045.2.1" {
         let parameters = algorithm
             .parameters
             .as_ref()
@@ -270,17 +262,51 @@ fn key_algorithm(
         let curve: der::asn1::ObjectIdentifier = parameters
             .decode_as()
             .map_err(|err| Error::Key(format!("invalid EC curve parameters: {err}")))?;
-        return if curve == der::oid::db::rfc5912::SECP_256_R_1 {
-            Ok(kryptering::KeyAlgorithm::Ec(kryptering::EcCurve::P256))
-        } else if curve == der::oid::db::rfc5912::SECP_384_R_1 {
-            Ok(kryptering::KeyAlgorithm::Ec(kryptering::EcCurve::P384))
-        } else if curve == der::oid::db::rfc5912::SECP_521_R_1 {
-            Ok(kryptering::KeyAlgorithm::Ec(kryptering::EcCurve::P521))
-        } else {
-            Err(Error::UnsupportedAlgorithm(format!("EC curve OID {curve}")))
-        };
+        Some(curve.to_string())
+    } else {
+        None
+    };
+    key_algorithm_from_oids(&oid, curve.as_deref())
+}
+
+fn key_algorithm_pkcs8(
+    algorithm: &pkcs8::AlgorithmIdentifierRef<'_>,
+) -> Result<kryptering::KeyAlgorithm, Error> {
+    let oid = algorithm.oid.to_string();
+    let curve = if oid == "1.2.840.10045.2.1" {
+        let parameters = algorithm
+            .parameters
+            .as_ref()
+            .ok_or_else(|| Error::Key("EC key has no named-curve parameters".into()))?;
+        let curve: pkcs8::der::asn1::ObjectIdentifier = parameters
+            .decode_as()
+            .map_err(|err| Error::Key(format!("invalid EC curve parameters: {err}")))?;
+        Some(curve.to_string())
+    } else {
+        None
+    };
+    key_algorithm_from_oids(&oid, curve.as_deref())
+}
+
+fn key_algorithm_from_oids(
+    oid: &str,
+    curve: Option<&str>,
+) -> Result<kryptering::KeyAlgorithm, Error> {
+    match oid {
+        "1.2.840.113549.1.1.1" | "1.2.840.113549.1.1.10" => Ok(kryptering::KeyAlgorithm::Rsa),
+        "1.2.840.10040.4.1" => Ok(kryptering::KeyAlgorithm::Dsa),
+        "1.3.101.112" => Ok(kryptering::KeyAlgorithm::Ed25519),
+        "1.2.840.10045.2.1" => match curve {
+            Some("1.2.840.10045.3.1.7") => {
+                Ok(kryptering::KeyAlgorithm::Ec(kryptering::EcCurve::P256))
+            }
+            Some("1.3.132.0.34") => Ok(kryptering::KeyAlgorithm::Ec(kryptering::EcCurve::P384)),
+            Some("1.3.132.0.35") => Ok(kryptering::KeyAlgorithm::Ec(kryptering::EcCurve::P521)),
+            Some(curve) => Err(Error::UnsupportedAlgorithm(format!("EC curve OID {curve}"))),
+            None => Err(Error::Key("EC key has no named-curve parameters".into())),
+        },
+        _ => Err(Error::UnsupportedAlgorithm(format!(
+            "key algorithm OID {oid}"
+        ))),
     }
-    Err(Error::UnsupportedAlgorithm(format!(
-        "key algorithm OID {oid}"
-    )))
 }

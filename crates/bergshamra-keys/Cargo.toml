@@ -26,14 +26,12 @@ rustcrypto = [
     "dep:pkcs1",
     "dep:num-bigint-dig",
     "dep:num-traits",
-    "dep:signature",
     # These crates are only used to derive public components while importing
     # PQ private keys into the RustCrypto adapter.  Merely enabling the
     # provider-neutral `post-quantum` URI/API surface with another provider
     # must not pull RustCrypto primitive implementations into that build.
     "dep:ml-dsa",
     "dep:slh-dsa",
-    "dep:pkcs8-pq",
     "dep:const-oid-pq",
     "pkcs8/encryption",
     "pkcs8/3des",
@@ -71,8 +69,7 @@ p256 = { workspace = true, features = ["ecdsa"], optional = true }
 p384 = { workspace = true, features = ["ecdsa"], optional = true }
 p521 = { workspace = true, features = ["ecdsa"], optional = true }
 pkcs1 = { workspace = true, optional = true }
-pkcs8 = { version = "0.10", features = ["std", "pem"] }
-pkcs8-pq = { workspace = true, optional = true }
+pkcs8 = { workspace = true, features = ["std", "pem"] }
 const-oid-pq = { workspace = true, optional = true }
 spki.workspace = true
 der.workspace = true
@@ -82,10 +79,9 @@ bergshamra-pkcs12.workspace = true
 base64.workspace = true
 num-bigint-dig = { workspace = true, optional = true }
 num-traits = { workspace = true, optional = true }
-signature = { workspace = true, optional = true }
 uppsala.workspace = true
 tsp-ltv.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-rand.workspace = true
+getrandom.workspace = true
