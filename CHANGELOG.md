@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.12.2 [2026-12-03]
+
+### Security
+
+- Bounded X.509 alternative issuer-path exploration and CRL issuer
+  authentication with a shared work budget. Validation fails closed when the
+  budget is exhausted, preventing attacker-controlled same-name certificates
+  in XML `KeyInfo` from causing combinatorial CPU denial of service.
+- CRL issuer authentication now retries alternative signature-valid
+  certificate paths. A forged XML ancestor can no longer shadow a configured
+  intermediate and cause a valid revocation to be ignored.
+
+### Changed
+
+- Work-budget accounting charges only trust anchors whose subject matches the
+  requested issuer, preserving capacity for large heterogeneous trust stores.
+- Added end-to-end ML-DSA-44 certificate-chain and CRL coverage for valid and
+  tampered signatures and authenticated revocation.
+- Bumped all workspace crates and internal dependency requirements to 0.12.2.
+
 ## 0.12.1 [2026-12-03]
 
 ### Changed

@@ -4,7 +4,7 @@ XML Security library implementing the W3C XML Digital Signatures
 (XML-DSig), XML Encryption (XML-Enc), and XML Canonicalization (C14N)
 specifications. Document cryptography is selectable between RustCrypto and
 AWS-LC through Kryptering; XML parsing uses
-[Uppsala](https://crates.io/crates/uppsala) 0.12.1. Bergshamra 0.12.1 is
+[Uppsala](https://crates.io/crates/uppsala) 0.12.1. Bergshamra 0.12.2 is
 released on December 3, 2026, and requires Rust 1.88.
 
 ## Features
