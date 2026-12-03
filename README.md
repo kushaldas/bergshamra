@@ -4,8 +4,8 @@ XML Security library implementing the W3C XML Digital Signatures
 (XML-DSig), XML Encryption (XML-Enc), and XML Canonicalization (C14N)
 specifications. Document cryptography is selectable between RustCrypto and
 AWS-LC through Kryptering; XML parsing uses
-[Uppsala](https://crates.io/crates/uppsala) 0.12.1. Bergshamra 0.12.0 is
-released on November 9, 2026, and requires Rust 1.88.
+[Uppsala](https://crates.io/crates/uppsala) 0.12.1. Bergshamra 0.12.1 is
+released on December 3, 2026, and requires Rust 1.88.
 
 ## Features
 
@@ -363,3 +363,13 @@ verifier using the defences described above.
 ## License
 
 BSD-2-Clause License. See [LICENSE](LICENSE) for details.
+
+## PQ certificate trust in 0.12.1
+
+`post-quantum` now enables tsp-ltv 0.7.0 verification of pure ML-DSA-44/65/87
+and SLH-DSA/SHA-2 128s/128f/192s/192f/256s/256f certificates and CRLs.
+AlgorithmIdentifier parameters must be absent and issuer SPKI must match
+exactly. Existing chain/validity/usage/constraint/revocation checks remain.
+Ed25519/X25519 have moved together to 3.x; Curve25519 resolves to 5.1.0.
+The workspace uses tsp-ltv 0.7.0 from crates.io. Use one document provider;
+the RustCrypto provider is retained for PQ operations.

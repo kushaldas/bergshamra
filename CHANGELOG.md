@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.12.1 [2026-12-03]
+
+### Changed
+
+- Updated tsp-ltv to the published 0.7.0 release from crates.io.
+- The `post-quantum` feature now enables tsp-ltv verification of pure
+  ML-DSA and SLH-DSA/SHA-2 certificates and CRLs.
+- Updated Ed25519 and X25519 to the 3.x Dalek releases, sharing
+  Curve25519 5.1.0, and refreshed compatible transitive dependencies.
+- Bumped all workspace crates and internal dependency requirements to 0.12.1.
+
+### Fixed
+
+- Explicitly trusted CA-issued signing certificates are no longer treated
+  as self-signed certificates. Validity checks and configured CRL checks
+  still apply to directly trusted certificates.
+
 ## 0.12.0 [2026-11-09]
 
 ### Security

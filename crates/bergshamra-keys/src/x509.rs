@@ -101,19 +101,25 @@ pub fn validate_cert_chain(
         Some(resolve_verification_time(config.verification_time)?)
     };
 
-    // Check if the leaf is directly a trusted cert (self-signed trusted)
+    // Exact out-of-band certificate trust also supports CA-issued signing
+    // certificates. Such a certificate is not self-signed: its issuer's
+    // signature cannot be verified using its subject public key.
     let leaf_der_owned = leaf_der.to_vec();
     if trust_store.contains_der(&leaf_der_owned) {
-        // Self-signed trusted cert — verify self-signature via tsp-ltv
-        tsp_ltv::crypto::verify::verify_certificate_signature_with_policy(
-            &leaf,
-            &leaf,
-            &sig_policy,
-        )
-        .map_err(|e| Error::Certificate(format!("self-signature verification failed: {e}")))?;
+        if leaf.tbs_certificate.subject == leaf.tbs_certificate.issuer {
+            tsp_ltv::crypto::verify::verify_certificate_signature_with_policy(
+                &leaf,
+                &leaf,
+                &sig_policy,
+            )
+            .map_err(|e| Error::Certificate(format!("self-signature verification failed: {e}")))?;
+        }
         // Check time validity if required
         if let Some(ref time) = validation_time {
             check_cert_time_validity(&leaf, time)?;
+        }
+        if !config.crls.is_empty() {
+            check_crls(&leaf, config.crls, config.verification_time)?;
         }
         return Ok(());
     }
@@ -251,4 +257,28 @@ fn check_crls(
     }
 
     Ok(())
+}
+
+#[cfg(all(test, feature = "post-quantum"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicitly_pinned_ca_issued_pq_certificate_is_not_treated_as_self_signed() {
+        let cert = include_bytes!("../../../test-data/keys/ml-dsa/ml-dsa-44-cert.der").to_vec();
+        let anchors = [cert.clone()];
+        let mut config = CertValidationConfig {
+            trusted_certs: &anchors,
+            untrusted_certs: &[],
+            crls: &[],
+            verification_time: Some("2026-12-03+12:00:00"),
+            skip_time_checks: false,
+        };
+        validate_cert_chain(&cert, &[], &config).unwrap();
+        config.verification_time = Some("2200-01-01+00:00:00");
+        assert!(validate_cert_chain(&cert, &[], &config).is_err());
+        config.verification_time = Some("2026-12-03+12:00:00");
+        config.trusted_certs = &[];
+        assert!(validate_cert_chain(&cert, &[], &config).is_err());
+    }
 }

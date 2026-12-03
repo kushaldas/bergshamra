@@ -1497,7 +1497,7 @@ mod tests {
     #[test]
     fn test_load_x25519_private_raw() {
         // Generate a random X25519 key and load it
-        let secret = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
         let expected_public = x25519_dalek::PublicKey::from(&secret);
 
         let key = load_x25519_private_raw(secret.as_bytes()).expect("load X25519 private");
@@ -1515,7 +1515,7 @@ mod tests {
 
     #[test]
     fn test_load_x25519_public_raw() {
-        let secret = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
         let public = x25519_dalek::PublicKey::from(&secret);
 
         let key = load_x25519_public_raw(public.as_bytes()).expect("load X25519 public");
@@ -1546,7 +1546,7 @@ mod tests {
     #[test]
     fn test_x25519_key_value_xml() {
         // Verify to_key_value_xml produces correct ECKeyValue with X25519 NamedCurve
-        let secret = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
         let key = load_x25519_private_raw(secret.as_bytes()).expect("load X25519 private");
         let xml = key
             .data
@@ -1573,7 +1573,7 @@ mod tests {
         let mut mgr = KeysManager::new();
         assert!(mgr.find_x25519().is_none());
 
-        let secret = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
         let key = load_x25519_private_raw(secret.as_bytes()).expect("load X25519 private");
         mgr.add_key(key);
 
