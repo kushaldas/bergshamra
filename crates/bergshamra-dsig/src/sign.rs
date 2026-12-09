@@ -156,9 +156,16 @@ fn sign_owned_with_target(
                 find_child_element(&doc, reference, ns::DSIG, ns::node::TRANSFORMS);
 
             let fast_digest = reference_node_set_for_fast(&doc, &initial_id_map, uri)?
-                .and_then(|node_set| {
-                    try_fast_reference_digest(&doc, sig_node, node_set, transforms_node, digest_uri)
-                        .transpose()
+                .and_then(|(node_set, resolved_node)| {
+                    try_fast_reference_digest(
+                        &doc,
+                        sig_node,
+                        node_set,
+                        resolved_node,
+                        transforms_node,
+                        digest_uri,
+                    )
+                    .transpose()
                 })
                 .transpose()?;
 
@@ -300,9 +307,16 @@ fn sign_owned_with_target(
         // from the parsed document. Any transform chain outside that narrow
         // shape returns `None` and is handled by the generic pipeline below.
         let fast_digest = reference_node_set_for_fast(&cur_doc, &cur_id_map, uri)?
-            .and_then(|node_set| {
-                try_fast_reference_digest(&cur_doc, cur_sig, node_set, transforms_node, digest_uri)
-                    .transpose()
+            .and_then(|(node_set, resolved_node)| {
+                try_fast_reference_digest(
+                    &cur_doc,
+                    cur_sig,
+                    node_set,
+                    resolved_node,
+                    transforms_node,
+                    digest_uri,
+                )
+                .transpose()
             })
             .transpose()?;
 
@@ -687,89 +701,83 @@ pub fn build_enveloped_signature_from_digest(
     use base64::Engine;
     let digest_b64 = base64::engine::general_purpose::STANDARD.encode(digest_bytes);
 
-    // Build wrapper document carrying the root element's namespaces and
-    // inherited xml:* attributes + the <ds:Signature> with DigestValue already
-    // populated, so SignedInfo C14N runs on a ~1-2 KiB DOM instead of the
-    // entire payload document.
-    let mut wrapped = String::with_capacity(key_info.len() + 1024);
-    wrapped.push_str("<_bwrap");
-    for (pfx, uri) in root_ns_decls {
-        if !pfx.is_empty() && !bergshamra_xml::document::is_ncname(pfx) {
-            return Err(Error::XmlStructure(format!(
-                "invalid namespace prefix in root_ns_decls: {pfx}"
-            )));
-        }
-        wrapped.push_str(" xmlns");
-        if !pfx.is_empty() {
-            wrapped.push(':');
-            wrapped.push_str(pfx);
-        }
-        wrapped.push_str("=\"");
-        wrapped.push_str(&bergshamra_c14n::escape::escape_attr(uri));
-        wrapped.push('"');
-    }
-    for (name, val) in root_xml_attrs {
-        let local = name.strip_prefix("xml:").unwrap_or(name);
-        if !bergshamra_xml::document::is_ncname(local) {
-            return Err(Error::XmlStructure(format!(
-                "invalid xml:* attribute name in root_xml_attrs: {name}"
-            )));
-        }
-        wrapped.push_str(" xml:");
-        wrapped.push_str(local);
-        wrapped.push_str("=\"");
-        wrapped.push_str(&bergshamra_c14n::escape::escape_attr(val));
-        wrapped.push('"');
-    }
-    wrapped.push_str(
-        "><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">\
+    // Build the `<ds:Signature>` template with DigestValue already populated,
+    // wrapped with only the root namespace declarations referenced by the
+    // template so wide root start tags are never sent through uppsala's
+    // duplicate-attribute check (ADR-0015). Remaining root namespace
+    // declarations and `xml:*` attributes are attached programmatically to
+    // `<_bwrap>` in O(N) time so SignedInfo C14N sees the exact same ancestor
+    // environment as inside the full document.
+    let mut sig_xml = String::with_capacity(key_info.len() + 1024);
+    sig_xml.push_str(
+        "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">\
 <ds:SignedInfo>\
 <ds:CanonicalizationMethod Algorithm=\"",
     );
-    wrapped.push_str(c14n);
-    wrapped.push_str(
+    sig_xml.push_str(c14n);
+    sig_xml.push_str(
         "\"/>\
 <ds:SignatureMethod Algorithm=\"",
     );
-    wrapped.push_str(sig_method);
-    wrapped.push_str(
+    sig_xml.push_str(sig_method);
+    sig_xml.push_str(
         "\"/>\
 <ds:Reference URI=\"",
     );
-    wrapped.push_str(&ref_uri);
-    wrapped.push_str(
+    sig_xml.push_str(&ref_uri);
+    sig_xml.push_str(
         "\">\
 <ds:Transforms>\
 <ds:Transform Algorithm=\"",
     );
-    wrapped.push_str(algorithm::ENVELOPED_SIGNATURE);
-    wrapped.push_str(
+    sig_xml.push_str(algorithm::ENVELOPED_SIGNATURE);
+    sig_xml.push_str(
         "\"/>\
 <ds:Transform Algorithm=\"",
     );
-    wrapped.push_str(c14n);
-    wrapped.push_str(
+    sig_xml.push_str(c14n);
+    sig_xml.push_str(
         "\"/>\
 </ds:Transforms>\
 <ds:DigestMethod Algorithm=\"",
     );
-    wrapped.push_str(dig_method);
-    wrapped.push_str(
+    sig_xml.push_str(dig_method);
+    sig_xml.push_str(
         "\"/>\
 <ds:DigestValue>",
     );
-    wrapped.push_str(&digest_b64);
-    wrapped.push_str(
+    sig_xml.push_str(&digest_b64);
+    sig_xml.push_str(
         "</ds:DigestValue>\
 </ds:Reference>\
 </ds:SignedInfo>\
 <ds:SignatureValue></ds:SignatureValue>",
     );
-    wrapped.push_str(key_info);
-    wrapped.push_str("</ds:Signature></_bwrap>");
+    sig_xml.push_str(key_info);
+    sig_xml.push_str("</ds:Signature>");
 
-    let mut sig_doc = uppsala::parse(&wrapped)
-        .map_err(|e| Error::XmlParse(format!("generated signature template: {e}")))?;
+    let validated_xml_attrs = crate::wrapper::validate_root_xml_attrs(root_xml_attrs)
+        .map_err(crate::wrapper::WrapperError::into_error)?;
+    let prepared = crate::wrapper::prepare_wrapped_signature(&sig_xml, root_ns_decls).map_err(
+        |e| match e {
+            crate::wrapper::WrapperError::InvalidRootNs(msg) => Error::XmlStructure(msg),
+            other => other.into_error(),
+        },
+    )?;
+    let mut sig_doc = crate::wrapper::parse_prepared_wrapper(&prepared.wrapped_xml, &[], &[])
+        .map_err(|e| {
+            Error::XmlParse(format!("generated signature template: {}", e.into_error()))
+        })?;
+    let inline_ns_count = sig_doc
+        .document_element()
+        .and_then(|root| sig_doc.element(root))
+        .map_or(0, |el| el.namespace_declarations.len());
+    crate::wrapper::attach_wrapper_context(
+        &mut sig_doc,
+        &prepared.extra_ns_decls,
+        &validated_xml_attrs,
+    )
+    .map_err(crate::wrapper::WrapperError::into_error)?;
     let mut id_attrs: Vec<&str> = vec!["Id", "ID", "id", "AssertionID"];
     id_attrs.extend(ctx.id_attrs.iter().map(String::as_str));
     let ids = build_id_map(&sig_doc, &id_attrs)?;
@@ -856,6 +864,14 @@ pub fn build_enveloped_signature_from_digest(
             })
         });
         if has_key_placeholder {
+            // Strip unreferenced root namespaces and root xml:* attributes from
+            // `<_bwrap>` before serializing/reparsing for KeyInfo placeholder
+            // expansion (SignedInfo is already signed), so a wide root never
+            // gets reparsed here either.
+            if let Some(el) = sig_doc.element_mut(wrap_root) {
+                el.namespace_declarations.truncate(inline_ns_count);
+                el.attributes.clear();
+            }
             // The wrapper holds nothing but the generated Signature, so the
             // helpers need no narrower scope here.
             let mut wrapper_xml = sig_doc.node_to_xml_with_options(wrap_root, &compact);
@@ -1270,9 +1286,16 @@ pub fn sign_document_node(
         let transforms_node = find_child_element(doc, reference, ns::DSIG, ns::node::TRANSFORMS);
 
         let fast_digest = reference_node_set_for_fast(doc, &id_map, &uri)?
-            .and_then(|node_set| {
-                try_fast_reference_digest(doc, sig_node, node_set, transforms_node, &digest_uri)
-                    .transpose()
+            .and_then(|(node_set, resolved_node)| {
+                try_fast_reference_digest(
+                    doc,
+                    sig_node,
+                    node_set,
+                    resolved_node,
+                    transforms_node,
+                    &digest_uri,
+                )
+                .transpose()
             })
             .transpose()?;
 
@@ -1750,23 +1773,27 @@ fn build_id_map(doc: &Document<'_>, attr_names: &[&str]) -> Result<HashMap<Strin
     bergshamra_xml::document::build_id_map_with_matcher(doc, &matcher, true)
 }
 
-/// Resolve a reference URI into the node-set shape used by the signing fast path.
+/// Fast-path selected node-set plus the resolved same-document node, when known.
+type FastReferenceNodeSet = (Option<NodeSet>, Option<NodeId>);
+
+/// Resolve a reference URI into the node-set shape and optional resolved target
+/// node used by the signing fast path.
 ///
 /// Returns:
 ///
 /// - `Ok(None)` when the URI is not a same-document reference and must use the
 ///   generic pipeline.
-/// - `Ok(Some(None))` for `#xpointer(/)`, which means "the whole parsed
+/// - `Ok(Some((None, None)))` for `#xpointer(/)`, which means "the whole parsed
 ///   document" and therefore no subset node set.
-/// - `Ok(Some(Some(node_set)))` for empty URI, bare `#id`, and
+/// - `Ok(Some((Some(node_set), resolved_node)))` for empty URI, bare `#id`, and
 ///   `#xpointer(id(...))` references that the fast path can canonicalize.
 fn reference_node_set_for_fast(
     doc: &Document<'_>,
     id_map: &HashMap<String, NodeId>,
     uri: &str,
-) -> Result<Option<Option<NodeSet>>, Error> {
+) -> Result<Option<FastReferenceNodeSet>, Error> {
     if uri.is_empty() {
-        return Ok(Some(Some(NodeSet::all_without_comments(doc))));
+        return Ok(Some((Some(NodeSet::all_without_comments(doc)), None)));
     }
 
     let Some(fragment) = bergshamra_xml::xpath::parse_same_document_ref(uri) else {
@@ -1774,7 +1801,7 @@ fn reference_node_set_for_fast(
     };
 
     if fragment == "xpointer(/)" {
-        return Ok(Some(None));
+        return Ok(Some((None, None)));
     }
 
     let is_xpointer = bergshamra_xml::xpath::parse_xpointer_id(fragment).is_some();
@@ -1785,7 +1812,7 @@ fn reference_node_set_for_fast(
     } else {
         NodeSet::tree_without_comments(resolved_id, doc)
     };
-    Ok(Some(Some(node_set)))
+    Ok(Some((Some(node_set), Some(resolved_id))))
 }
 
 /// Canonicalization mode, InclusiveNamespaces PrefixList, and selected node-set.
@@ -1800,6 +1827,7 @@ fn try_fast_reference_digest(
     doc: &Document<'_>,
     sig_node: NodeId,
     node_set: Option<NodeSet>,
+    resolved_node: Option<NodeId>,
     transforms_node: Option<NodeId>,
     digest_uri: &str,
 ) -> Result<Option<Vec<u8>>, Error> {
@@ -1809,7 +1837,7 @@ fn try_fast_reference_digest(
         return Ok(None);
     };
 
-    let size_hint = doc.input_text().len();
+    let size_hint = crate::digest_sink::reference_digest_size_hint(doc, resolved_node);
     let (digest_bytes, ()) = crate::digest_sink::compute_digest_streaming(
         digest_uri,
         size_hint,

@@ -39,7 +39,7 @@ pub fn validate_node_qnames(doc: &Document<'_>, id: NodeId) -> Result<(), Error>
     }
     check(local);
     doc.for_each_attribute_full(id, |_, prefix, local, _| {
-        if let Some(prefix) = prefix {
+        if let Some(prefix) = prefix.filter(|p| !p.is_empty()) {
             check(prefix);
         }
         check(local);
@@ -439,5 +439,104 @@ mod tests {
         let doc = xdoc.parse_doc().expect("parse document");
         let msg = duplicate_error_message(xdoc.build_id_map(&doc));
         assert!(msg.contains("duplicate ID: a"), "got: {msg}");
+    }
+
+    #[test]
+    fn validate_node_qnames_allows_empty_attribute_prefix_and_validates_local() {
+        use std::borrow::Cow;
+        use uppsala::{Attribute, QName};
+
+        const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+
+        let mut doc = Document::new();
+        let root = doc.create_element(QName::local("Root"));
+        doc.append_child(doc.root(), root);
+        {
+            let el = doc.element_mut(root).unwrap();
+            // Empty stored prefix on unnamespaced, xml-namespaced, and custom
+            // namespaced attributes is treated as absent by both C14N renderers.
+            el.attributes.push(Attribute {
+                name: QName {
+                    namespace_uri: None,
+                    prefix: Some(Cow::Borrowed("")),
+                    local_name: Cow::Borrowed("id"),
+                },
+                value: Cow::Borrowed("r1"),
+            });
+            el.attributes.push(Attribute {
+                name: QName {
+                    namespace_uri: Some(Cow::Borrowed(XML_NS)),
+                    prefix: Some(Cow::Borrowed("")),
+                    local_name: Cow::Borrowed("lang"),
+                },
+                value: Cow::Borrowed("en"),
+            });
+            el.attributes.push(Attribute {
+                name: QName {
+                    namespace_uri: Some(Cow::Borrowed("urn:example")),
+                    prefix: Some(Cow::Borrowed("")),
+                    local_name: Cow::Borrowed("flag"),
+                },
+                value: Cow::Borrowed("1"),
+            });
+        }
+        validate_node_qnames(&doc, root)
+            .expect("empty stored attribute prefix must be allowed when local name is valid");
+
+        // Invalid local name must still be rejected when attribute prefix is empty.
+        let mut bad_local = Document::new();
+        let bad_local_root = bad_local.create_element(QName::local("Root"));
+        bad_local.append_child(bad_local.root(), bad_local_root);
+        bad_local
+            .element_mut(bad_local_root)
+            .unwrap()
+            .attributes
+            .push(Attribute {
+                name: QName {
+                    namespace_uri: Some(Cow::Borrowed(XML_NS)),
+                    prefix: Some(Cow::Borrowed("")),
+                    local_name: Cow::Borrowed("1bad"),
+                },
+                value: Cow::Borrowed("en"),
+            });
+        assert!(matches!(
+            validate_node_qnames(&bad_local, bad_local_root),
+            Err(Error::XmlParse(_))
+        ));
+
+        // Invalid non-empty attribute prefix must still be rejected.
+        let mut bad_pfx = Document::new();
+        let bad_pfx_root = bad_pfx.create_element(QName::local("Root"));
+        bad_pfx.append_child(bad_pfx.root(), bad_pfx_root);
+        bad_pfx
+            .element_mut(bad_pfx_root)
+            .unwrap()
+            .attributes
+            .push(Attribute {
+                name: QName {
+                    namespace_uri: Some(Cow::Borrowed("urn:example")),
+                    prefix: Some(Cow::Borrowed("1bad")),
+                    local_name: Cow::Borrowed("ok"),
+                },
+                value: Cow::Borrowed("v"),
+            });
+        assert!(matches!(
+            validate_node_qnames(&bad_pfx, bad_pfx_root),
+            Err(Error::XmlParse(_))
+        ));
+
+        // Empty stored element prefix is NOT ignored by C14N element rendering
+        // and must remain rejected.
+        let mut bad_elem = Document::new();
+        let bad_elem_root = bad_elem.create_element(QName {
+            namespace_uri: None,
+            prefix: Some(Cow::Borrowed("")),
+            local_name: Cow::Borrowed("Root"),
+        });
+        bad_elem.append_child(bad_elem.root(), bad_elem_root);
+        assert!(matches!(
+            validate_node_qnames(&bad_elem, bad_elem_root),
+            Err(Error::XmlParse(_))
+        ));
     }
 }

@@ -206,27 +206,27 @@ fn try_verify_streaming(ctx: &DsigContext, xml: &str) -> Result<Option<VerifyRes
         return Ok(None);
     };
 
-    // Parse only the tiny <Signature> fragment wrapped with the root element's
-    // in-scope namespace declarations so SignedInfo C14N sees the exact same
-    // namespace environment as in the full document.
-    let mut wrapped = String::with_capacity(sig_info.sig_range.len() + 512);
-    wrapped.push_str("<_bwrap");
-    for (pfx, uri) in &sig_info.root_ns_decls {
-        wrapped.push_str(" xmlns");
-        if !pfx.is_empty() {
-            wrapped.push(':');
-            wrapped.push_str(pfx);
+    // Parse only the tiny <Signature> fragment wrapped with the root namespace
+    // declarations actually referenced by the fragment so a wide root start tag
+    // never goes through uppsala's quadratic duplicate-attribute check
+    // (ADR-0015). Remaining root namespace declarations are attached directly
+    // to `<_bwrap>` before `<SignedInfo>` C14N.
+    let wide_root_ns = sig_info.root_ns_decls.len() > crate::wrapper::MAX_WRAPPER_PARSE_NS;
+    let sig_xml = &xml[sig_info.sig_range.clone()];
+    let prepared = match crate::wrapper::prepare_wrapped_signature(sig_xml, &sig_info.root_ns_decls)
+    {
+        Ok(p) => p,
+        Err(e) => return Err(e.into_error()),
+    };
+    let mut sig_doc = match crate::wrapper::parse_prepared_wrapper(&prepared.wrapped_xml, &[], &[])
+    {
+        Ok(doc) => doc,
+        Err(e) => {
+            if wide_root_ns {
+                return Err(e.into_error());
+            }
+            return Ok(None);
         }
-        wrapped.push_str("=\"");
-        wrapped.push_str(&bergshamra_c14n::escape::escape_attr(uri));
-        wrapped.push('"');
-    }
-    wrapped.push('>');
-    wrapped.push_str(&xml[sig_info.sig_range.clone()]);
-    wrapped.push_str("</_bwrap>");
-
-    let Ok(sig_doc) = uppsala::parse(&wrapped) else {
-        return Ok(None);
     };
     let Some(wrap_root) = sig_doc.document_element() else {
         return Ok(None);
@@ -239,14 +239,44 @@ fn try_verify_streaming(ctx: &DsigContext, xml: &str) -> Result<Option<VerifyRes
     // Collect any IDs declared inside <Signature> itself so duplicate-ID
     // detection catches collisions both within <Signature> and between
     // <Signature> and the rest of the document.
-    let Ok(sig_id_map) = build_id_map(&sig_doc, &id_attrs) else {
-        // Duplicate ID inside <Signature> itself -> let full DOM report the exact error.
-        return Ok(None);
+    let sig_id_map = match build_id_map(&sig_doc, &id_attrs) {
+        Ok(map) => map,
+        Err(e) => {
+            if wide_root_ns {
+                return Err(e);
+            }
+            // Duplicate ID inside <Signature> itself -> let full DOM report the exact error.
+            return Ok(None);
+        }
     };
 
     // Check <SignedInfo> structure and confirm fast-path eligibility.
     let Some(signed_info) = find_child_element(&sig_doc, sig_node, ns::DSIG, ns::node::SIGNED_INFO)
     else {
+        if wide_root_ns {
+            // Avoid sending a wide root start tag to the quadratic DOM fallback
+            // for an unauthenticated `<ds:Signature/>` missing `<SignedInfo>`.
+            // Still validate the rest of the document in linear time for
+            // duplicate IDs before reporting the missing element.
+            let initial_id_strs: Vec<&str> = sig_id_map.keys().map(String::as_str).collect();
+            let check_opts = StreamOptions {
+                mode: C14nMode::Exclusive,
+                inclusive_prefixes: &[],
+                emit_comments: false,
+                include_top_level_misc: false,
+                skip_range: Some(sig_info.sig_range.clone()),
+                id_attrs: &id_attrs,
+                initial_ids: &initial_id_strs,
+                expected_root_id: None,
+            };
+            let mut sink = NullC14nSink;
+            if let Some(sinfo) = try_stream_canonicalize(xml, &check_opts, &mut sink)? {
+                if let Some(dup) = sinfo.duplicate_id {
+                    return Err(Error::XmlStructure(format!("duplicate ID: {dup}")));
+                }
+            }
+            return Err(Error::MissingElement("SignedInfo".into()));
+        }
         return Ok(None);
     };
     let Some(c14n_method_node) = find_child_element(
@@ -439,6 +469,11 @@ fn try_verify_streaming(ctx: &DsigContext, xml: &str) -> Result<Option<VerifyRes
         }));
     }
 
+    // Attach remaining root namespace declarations directly to `<_bwrap>` in
+    // O(N) time so `<SignedInfo>` C14N sees the full ancestor namespace context.
+    crate::wrapper::attach_wrapper_context(&mut sig_doc, &prepared.extra_ns_decls, &[])
+        .map_err(crate::wrapper::WrapperError::into_error)?;
+
     // Complete SignedInfo C14N + SignatureValue verification using the tiny `sig_doc`
     // and map the returned signature_node back to the full document's NodeId.
     let result = verify_signed_info_and_value(
@@ -453,6 +488,18 @@ fn try_verify_streaming(ctx: &DsigContext, xml: &str) -> Result<Option<VerifyRes
         NodeId::new(sig_info.sig_node_index),
     )?;
     Ok(Some(result))
+}
+
+/// No-op C14N sink used when validating document structure and duplicate IDs
+/// via streaming without computing a digest.
+struct NullC14nSink;
+
+impl bergshamra_c14n::C14nSink for NullC14nSink {
+    #[inline]
+    fn write(&mut self, _bytes: &[u8]) {}
+
+    #[inline]
+    fn write_byte(&mut self, _byte: u8) {}
 }
 
 /// Parsed plan for verifying a root-level enveloped `<ds:Signature>` fragment
@@ -480,8 +527,12 @@ pub struct EnvelopedSigVerifyPlan {
     resolved_node: Option<NodeId>,
     /// Reported `NodeId` of `<ds:Signature>`.
     reported_sig_node: NodeId,
-    /// Wrapped XML string carrying `<_bwrap xmlns:...><ds:Signature>...</ds:Signature></_bwrap>`.
+    /// Wrapped XML string carrying `<_bwrap ...><ds:Signature>...</ds:Signature></_bwrap>`
+    /// with only the root namespace declarations referenced by the signature fragment.
     wrapped_sig_xml: String,
+    /// Remaining validated root namespace declarations attached programmatically
+    /// to `<_bwrap>` before `<SignedInfo>` C14N.
+    extra_root_ns_decls: Vec<(String, String)>,
     /// SignedInfo C14N mode.
     si_c14n_mode: C14nMode,
 }
@@ -509,23 +560,8 @@ pub fn plan_enveloped_signature_fragment(
     let mut id_attrs: Vec<&str> = vec!["Id", "ID", "id", "AssertionID"];
     id_attrs.extend(ctx.id_attrs.iter().map(String::as_str));
 
-    let mut wrapped = String::with_capacity(sig_xml.len() + 512);
-    wrapped.push_str("<_bwrap");
-    for (pfx, uri) in root_ns_decls {
-        wrapped.push_str(" xmlns");
-        if !pfx.is_empty() {
-            wrapped.push(':');
-            wrapped.push_str(pfx);
-        }
-        wrapped.push_str("=\"");
-        wrapped.push_str(&bergshamra_c14n::escape::escape_attr(uri));
-        wrapped.push('"');
-    }
-    wrapped.push('>');
-    wrapped.push_str(sig_xml);
-    wrapped.push_str("</_bwrap>");
-
-    let sig_doc = uppsala::parse(&wrapped).ok()?;
+    let prepared = crate::wrapper::prepare_wrapped_signature(sig_xml, root_ns_decls).ok()?;
+    let sig_doc = crate::wrapper::parse_prepared_wrapper(&prepared.wrapped_xml, &[], &[]).ok()?;
     let wrap_root = sig_doc.document_element()?;
     let sig_node = find_child_element(&sig_doc, wrap_root, ns::DSIG, ns::node::SIGNATURE)?;
     let sig_id_map = build_id_map(&sig_doc, &id_attrs).ok()?;
@@ -654,7 +690,8 @@ pub fn plan_enveloped_signature_fragment(
         expected_digest,
         resolved_node,
         reported_sig_node: NodeId::new(sig_node_index),
-        wrapped_sig_xml: wrapped,
+        wrapped_sig_xml: prepared.wrapped_xml,
+        extra_root_ns_decls: prepared.extra_ns_decls,
         si_c14n_mode,
     })
 }
@@ -680,8 +717,12 @@ pub fn verify_enveloped_signature_with_digest(
         });
     }
 
-    let sig_doc =
-        uppsala::parse(&plan.wrapped_sig_xml).map_err(|e| Error::XmlParse(e.to_string()))?;
+    let sig_doc = crate::wrapper::parse_prepared_wrapper(
+        &plan.wrapped_sig_xml,
+        &plan.extra_root_ns_decls,
+        &[],
+    )
+    .map_err(crate::wrapper::WrapperError::into_error)?;
     let wrap_root = sig_doc
         .document_element()
         .ok_or_else(|| Error::MissingElement("wrapper root".into()))?;
@@ -1829,7 +1870,7 @@ fn try_fast_reference_digest(
         return Ok(None);
     };
 
-    let size_hint = doc.input_text().len();
+    let size_hint = crate::digest_sink::reference_digest_size_hint(doc, resolved_node);
     let (digest_bytes, ()) = crate::digest_sink::compute_digest_streaming(
         digest_uri,
         size_hint,
@@ -6447,5 +6488,222 @@ mod tests {
             matches!(err_dom, Error::XmlStructure(ref m) if m.contains("duplicate ID: body-1")),
             "unexpected error: {err_dom:?}"
         );
+    }
+
+    #[test]
+    fn test_wide_root_namespaces_avoid_quadratic_wrapper_parse_and_preserve_c14n() {
+        let mut keys = bergshamra_keys::KeysManager::new();
+        keys.add_key(bergshamra_keys::Key::new(
+            bergshamra_keys::KeyData::from_symmetric_bytes(
+                kryptering::KeyAlgorithm::Hmac,
+                b"0123456789abcdef0123456789abcdef",
+            )
+            .unwrap(),
+            bergshamra_keys::KeyUsage::Any,
+        ));
+        let ctx = DsigContext::new(keys);
+
+        let ns_count = 4000usize;
+        let mut root_open =
+            String::from(r#"<Root Id="root-1" xmlns:ds="http://www.w3.org/2000/09/xmldsig#""#);
+        let mut root_ns_decls = Vec::with_capacity(ns_count + 1);
+        root_ns_decls.push(("ds".to_owned(), ns::DSIG.to_owned()));
+        for i in 0..ns_count {
+            let pfx = format!("p{i}");
+            let uri = format!("urn:wide:{i}");
+            root_open.push_str(&format!(r#" xmlns:{pfx}="{uri}""#));
+            root_ns_decls.push((pfx, uri));
+        }
+        root_open.push('>');
+
+        // 1. Unauthenticated self-closing `<ds:Signature/>` on a wide root must
+        // be rejected directly without sending the wide tag to quadratic DOM parse.
+        let empty_sig_xml = format!("{root_open}<ds:Signature/><Body>hi</Body></Root>");
+        let err =
+            verify(&ctx, &empty_sig_xml).expect_err("empty <ds:Signature/> must fail verification");
+        assert!(
+            matches!(err, Error::MissingElement(ref m) if m == "SignedInfo"),
+            "expected MissingElement(SignedInfo), got: {err:?}"
+        );
+
+        // 2. Duplicate root namespace declaration on a wide root must be
+        // rejected with XmlParse in linear time.
+        let dup_ns_xml = format!(
+            r#"<Root xmlns:ds="http://www.w3.org/2000/09/xmldsig#" xmlns:p0="urn:a" {} xmlns:p0="urn:b"><ds:Signature/></Root>"#,
+            (1..=500)
+                .map(|i| format!(r#"xmlns:p{i}="urn:wide:{i}""#))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let err = verify(&ctx, &dup_ns_xml).expect_err("duplicate root xmlns must fail");
+        assert!(
+            matches!(err, Error::XmlParse(_)),
+            "expected XmlParse, got: {err:?}"
+        );
+
+        // 3. Fragment referencing more than MAX_WRAPPER_PARSE_NS inherited root
+        // prefixes must be rejected directly without DOM fallback.
+        let too_many_refs: String = (0..=crate::wrapper::MAX_WRAPPER_PARSE_NS)
+            .map(|i| format!("<p{i}:x/>"))
+            .collect();
+        let wide_sig_xml = format!(
+            "{root_open}<ds:Signature>{too_many_refs}</ds:Signature><Body>hi</Body></Root>"
+        );
+        let err = verify(&ctx, &wide_sig_xml)
+            .expect_err("signature referencing too many root prefixes must fail");
+        assert!(
+            matches!(err, Error::XmlStructure(_)),
+            "expected XmlStructure, got: {err:?}"
+        );
+
+        // 4. Fragment planner must return None on empty `<ds:Signature/>`
+        // without copying all 4,000 root declarations onto `_bwrap`.
+        assert!(plan_enveloped_signature_fragment(
+            &ctx,
+            "<ds:Signature/>",
+            1,
+            2,
+            &["root-1".to_owned()],
+            &root_ns_decls,
+            false,
+        )
+        .is_none());
+
+        // 5. Valid enveloped signatures on the 4,000-namespace root must sign,
+        // stream-verify, and fragment-verify cleanly for BOTH Inclusive C14N
+        // (which inherits all 4,000 namespaces on `<SignedInfo>`) and Exclusive C14N.
+        let payload = format!("{root_open}<Body>hello world</Body></Root>");
+        for c14n_alg in [algorithm::C14N, algorithm::EXC_C14N] {
+            let options = crate::sign::EnvelopedSignatureOptions::new(
+                Some("root-1"),
+                algorithm::HMAC_SHA256,
+                algorithm::SHA256,
+                c14n_alg,
+                None,
+            );
+            let signed = crate::sign::sign_enveloped_xml(&ctx, &payload, options)
+                .expect("sign wide-root payload");
+
+            // Streaming verification must succeed.
+            let res = verify(&ctx, &signed).expect("verify wide-root signature");
+            assert!(res.is_valid(), "c14n={c14n_alg}: {res:?}");
+
+            // Tampering the payload must return Invalid cleanly.
+            let tampered = signed.replace("hello world", "tampered!!!");
+            let bad = verify(&ctx, &tampered).expect("verify tampered wide-root");
+            assert!(!bad.is_valid(), "tampered payload must fail: {bad:?}");
+
+            // Fragment planner + verify_enveloped_signature_with_digest must also
+            // succeed and preserve all 4,000 namespaces for Inclusive SignedInfo C14N.
+            let sig_info = bergshamra_c14n::stream::inspect_enveloped_signature(
+                &signed,
+                &["Id", "ID", "id", "AssertionID"],
+            )
+            .expect("inspect enveloped signature");
+            let sig_fragment = &signed[sig_info.sig_range.clone()];
+            let plan = plan_enveloped_signature_fragment(
+                &ctx,
+                sig_fragment,
+                sig_info.root_node_index,
+                sig_info.sig_node_index,
+                &sig_info.root_ids,
+                &sig_info.root_ns_decls,
+                sig_info.root_has_xml_attrs,
+            )
+            .expect("plan wide-root fragment");
+            assert!(
+                !plan.wrapped_sig_xml.contains("xmlns:p0="),
+                "wrapped_sig_xml must not contain unreferenced root namespaces"
+            );
+            assert_eq!(plan.extra_root_ns_decls.len(), ns_count);
+
+            let stream_opts = bergshamra_c14n::stream::StreamOptions {
+                mode: if plan.exclusive {
+                    C14nMode::Exclusive
+                } else {
+                    C14nMode::Inclusive
+                },
+                inclusive_prefixes: &[],
+                emit_comments: plan.emit_comments,
+                include_top_level_misc: plan.include_top_level_misc,
+                skip_range: Some(sig_info.sig_range.clone()),
+                id_attrs: &["Id", "ID", "id", "AssertionID"],
+                initial_ids: &[],
+                expected_root_id: None,
+            };
+            let (digest, sinfo) = crate::digest_sink::compute_digest_streaming(
+                &plan.digest_uri,
+                signed.len(),
+                |sink| {
+                    bergshamra_c14n::stream::try_stream_canonicalize(&signed, &stream_opts, sink)
+                },
+                |sink| {
+                    bergshamra_c14n::stream::try_stream_canonicalize(&signed, &stream_opts, sink)
+                },
+            )
+            .expect("compute digest");
+            assert!(sinfo.is_some());
+            let frag_res = verify_enveloped_signature_with_digest(&ctx, &plan, &digest)
+                .expect("verify wide-root fragment");
+            assert!(
+                frag_res.is_valid(),
+                "fragment verify c14n={c14n_alg}: {frag_res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_small_id_references_in_large_document_verify_and_sign_cleanly() {
+        // Build a > 512 KiB document containing multiple tiny `#id` elements
+        // alongside a large unrelated payload, then sign and verify those tiny
+        // references through the fast DOM reference digest path.
+        let mut keys = bergshamra_keys::KeysManager::new();
+        keys.add_key(bergshamra_keys::Key::new(
+            bergshamra_keys::KeyData::from_symmetric_bytes(
+                kryptering::KeyAlgorithm::Hmac,
+                b"0123456789abcdef0123456789abcdef",
+            )
+            .unwrap(),
+            bergshamra_keys::KeyUsage::Any,
+        ));
+        let mut ctx = DsigContext::new(keys);
+        ctx.strict_verification = false;
+
+        let big_pad = "x".repeat(crate::digest_sink::PIPELINE_THRESHOLD + 32 * 1024);
+        let template = format!(
+            concat!(
+                r#"<Envelope>"#,
+                r#"<BigPayload>{big_pad}</BigPayload>"#,
+                r#"<Tiny Id="t1">one</Tiny>"#,
+                r#"<Tiny Id="t2">two</Tiny>"#,
+                r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">"#,
+                r#"<ds:SignedInfo>"#,
+                r#"<ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>"#,
+                r#"<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#hmac-sha256"/>"#,
+                r##"<ds:Reference URI="#t1"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue/></ds:Reference>"##,
+                r##"<ds:Reference URI="#t2"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue/></ds:Reference>"##,
+                r#"</ds:SignedInfo>"#,
+                r#"<ds:SignatureValue/>"#,
+                r#"</ds:Signature>"#,
+                r#"</Envelope>"#,
+            ),
+            big_pad = big_pad,
+        );
+        let signed = crate::sign::sign(&ctx, &template).expect("sign multi-ref large doc");
+        let doc = uppsala::parse(&signed).expect("parse signed");
+        assert!(doc.input_text().len() >= crate::digest_sink::PIPELINE_THRESHOLD);
+        let id_map = build_id_map(&doc, &["Id", "ID", "id", "AssertionID"]).expect("id map");
+        let t1 = *id_map.get("t1").expect("t1");
+        let t2 = *id_map.get("t2").expect("t2");
+        assert!(
+            crate::digest_sink::reference_digest_size_hint(&doc, Some(t1))
+                < crate::digest_sink::PIPELINE_THRESHOLD
+        );
+        assert!(
+            crate::digest_sink::reference_digest_size_hint(&doc, Some(t2))
+                < crate::digest_sink::PIPELINE_THRESHOLD
+        );
+        let res = verify_document(&ctx, &doc).expect("verify large doc with small #id refs");
+        assert!(res.is_valid(), "{res:?}");
     }
 }

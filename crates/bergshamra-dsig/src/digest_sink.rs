@@ -18,8 +18,47 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 /// Inputs at or above this byte length use the 2-thread pipelined hasher.
 pub(crate) const PIPELINE_THRESHOLD: usize = 512 * 1024;
 const INLINE_BUF_CAPACITY: usize = 64 * 1024;
+const INLINE_MIN_BUF_CAPACITY: usize = 1024;
+const INLINE_UNKNOWN_BUF_CAPACITY: usize = 4096;
 const PIPE_CHUNK_CAPACITY: usize = 96 * 1024;
 const PIPE_POOL_BUFFERS: usize = 16;
+
+/// Estimate the byte length of a same-document reference's target for sizing
+/// digest buffers and deciding whether to spawn the pipelined hashing thread.
+///
+/// When `resolved_node` is present (`#id` / `#xpointer(id(...))`), uses that
+/// subtree's serialized size hint rather than the entire document so small
+/// references inside large documents stay on the single-threaded inline path.
+pub(crate) fn reference_digest_size_hint(
+    doc: &uppsala::Document<'_>,
+    resolved_node: Option<uppsala::NodeId>,
+) -> usize {
+    match resolved_node {
+        Some(node) => {
+            let hint = doc.node_serialized_size_hint(node);
+            if hint > 0 {
+                hint
+            } else if doc.document_element() == Some(node) {
+                let root_hint = doc.node_serialized_size_hint(doc.root());
+                if root_hint > 0 {
+                    root_hint
+                } else {
+                    doc.input_text().len()
+                }
+            } else {
+                0
+            }
+        }
+        None => {
+            let root_hint = doc.node_serialized_size_hint(doc.root());
+            if root_hint > 0 {
+                root_hint
+            } else {
+                doc.input_text().len()
+            }
+        }
+    }
+}
 
 /// Single-threaded buffered digest sink for small/medium inputs.
 pub(crate) struct BufferedDigestSink {
@@ -31,11 +70,26 @@ impl BufferedDigestSink {
     #[cfg(test)]
     pub(crate) const BUFFER_CAPACITY: usize = INLINE_BUF_CAPACITY;
 
+    #[cfg(test)]
     pub(crate) fn new(digest_uri: &str) -> Result<Self, Error> {
+        Self::with_size_hint(digest_uri, INLINE_BUF_CAPACITY)
+    }
+
+    pub(crate) fn with_size_hint(digest_uri: &str, size_hint: usize) -> Result<Self, Error> {
+        let initial_cap = if size_hint == 0 {
+            INLINE_UNKNOWN_BUF_CAPACITY
+        } else {
+            size_hint.clamp(INLINE_MIN_BUF_CAPACITY, INLINE_BUF_CAPACITY)
+        };
         Ok(Self {
             ctx: DigestContext::from_uri(digest_uri)?,
-            buf: Vec::with_capacity(INLINE_BUF_CAPACITY),
+            buf: Vec::with_capacity(initial_cap),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffer_capacity(&self) -> usize {
+        self.buf.capacity()
     }
 
     #[inline]
@@ -138,7 +192,7 @@ where
     FP: FnOnce(&mut PipelinedDigestSink) -> Result<R, Error>,
 {
     if size_hint < PIPELINE_THRESHOLD {
-        let mut sink = BufferedDigestSink::new(digest_uri)?;
+        let mut sink = BufferedDigestSink::with_size_hint(digest_uri, size_hint)?;
         let res = produce_inline(&mut sink)?;
         let digest = sink.finalize()?;
         return Ok((digest, res));
@@ -354,5 +408,61 @@ mod tests {
             |_pipelined| -> Result<(), Error> { panic!("producer must not run") },
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn reference_digest_size_hint_uses_resolved_subtree_not_whole_doc() {
+        let big_body = "a".repeat(PIPELINE_THRESHOLD + 64 * 1024);
+        let xml = format!(
+            r#"<Root Id="root"><Small Id="small">hello</Small><Big Id="big">{big_body}</Big></Root>"#
+        );
+        let doc = uppsala::parse(&xml).expect("parse large doc");
+        let root_elem = doc.document_element().expect("root element");
+        let children = doc.children(root_elem);
+        let small = children[0];
+        let big = children[1];
+
+        // Whole-document and large-subtree hints stay >= PIPELINE_THRESHOLD,
+        // while the tiny `#small` subtree stays at its ~30-byte source length.
+        let whole_hint = reference_digest_size_hint(&doc, None);
+        let small_hint = reference_digest_size_hint(&doc, Some(small));
+        let big_hint = reference_digest_size_hint(&doc, Some(big));
+
+        assert!(whole_hint >= PIPELINE_THRESHOLD, "whole_hint={whole_hint}");
+        assert!(big_hint >= PIPELINE_THRESHOLD, "big_hint={big_hint}");
+        assert!(
+            small_hint > 0 && small_hint < 128,
+            "small subtree hint must reflect subtree size, got {small_hint}"
+        );
+
+        // Once the document is mutated (invalidating parsed source ranges),
+        // a non-root `#id` subtree must NOT fall back to the whole document size.
+        let mut mutated = uppsala::parse(&xml).expect("parse large doc");
+        let m_root = mutated.document_element().expect("root element");
+        let m_small = mutated.children(m_root)[0];
+        let extra = mutated.create_element(uppsala::QName::local("Extra"));
+        mutated.append_child(m_root, extra);
+
+        assert_eq!(reference_digest_size_hint(&mutated, Some(m_small)), 0);
+        assert!(reference_digest_size_hint(&mutated, None) >= PIPELINE_THRESHOLD);
+        assert!(reference_digest_size_hint(&mutated, Some(m_root)) >= PIPELINE_THRESHOLD);
+    }
+
+    #[test]
+    fn buffered_digest_sink_sizes_buffer_to_hint_and_handles_larger_output() {
+        let mut small_sink = BufferedDigestSink::with_size_hint(algorithm::SHA256, 64).unwrap();
+        assert!(
+            small_sink.buffer_capacity() < BufferedDigestSink::BUFFER_CAPACITY,
+            "small hint should not pre-allocate full 64 KiB buffer (got {})",
+            small_sink.buffer_capacity()
+        );
+
+        // Even if actual written data exceeds the small initial hint and buffer
+        // capacity, the sink must grow/flush and match the one-shot digest.
+        let data = pattern(INLINE_BUF_CAPACITY + 12_345);
+        mixed_writes(&mut small_sink, &data);
+        let got = small_sink.finalize().unwrap();
+        let expected = bergshamra_crypto::digest::digest(algorithm::SHA256, &data).unwrap();
+        assert_eq!(got, expected);
     }
 }

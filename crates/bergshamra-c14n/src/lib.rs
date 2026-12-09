@@ -503,4 +503,49 @@ mod tests {
             assert!(sink.bytes.is_empty());
         }
     }
+
+    #[test]
+    fn canonicalize_programmatic_dom_allows_empty_attribute_prefix() {
+        use std::borrow::Cow;
+        use uppsala::{Attribute, Document, QName};
+
+        const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+
+        let mut doc = Document::new();
+        let root = doc.create_element(QName::local("Root"));
+        doc.append_child(doc.root(), root);
+        {
+            let el = doc.element_mut(root).unwrap();
+            el.attributes.push(Attribute {
+                name: QName {
+                    namespace_uri: None,
+                    prefix: Some(Cow::Borrowed("")),
+                    local_name: Cow::Borrowed("foo"),
+                },
+                value: Cow::Borrowed("bar"),
+            });
+            el.attributes.push(Attribute {
+                name: QName {
+                    namespace_uri: Some(Cow::Borrowed(XML_NS)),
+                    prefix: Some(Cow::Borrowed("")),
+                    local_name: Cow::Borrowed("lang"),
+                },
+                value: Cow::Borrowed("en"),
+            });
+        }
+
+        for mode in [
+            C14nMode::Inclusive,
+            C14nMode::Inclusive11,
+            C14nMode::Exclusive,
+        ] {
+            let out = canonicalize_doc(&doc, mode, None, &[] as &[&str])
+                .expect("empty stored attribute prefix must canonicalize cleanly");
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                r#"<Root foo="bar" xml:lang="en"></Root>"#,
+                "mode={mode:?}"
+            );
+        }
+    }
 }
