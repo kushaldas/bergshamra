@@ -6615,7 +6615,10 @@ mod tests {
                 !plan.wrapped_sig_xml.contains("xmlns:p0="),
                 "wrapped_sig_xml must not contain unreferenced root namespaces"
             );
-            assert_eq!(plan.extra_root_ns_decls.len(), ns_count);
+            // `<ds:Signature xmlns:ds="...">` declares `ds` locally, so none of
+            // the root declarations (all `p0..` plus `ds`) need to be copied
+            // onto `<_bwrap>` for parsing.
+            assert_eq!(plan.extra_root_ns_decls.len(), ns_count + 1);
 
             let stream_opts = bergshamra_c14n::stream::StreamOptions {
                 mode: if plan.exclusive {
@@ -6705,5 +6708,122 @@ mod tests {
         );
         let res = verify_document(&ctx, &doc).expect("verify large doc with small #id refs");
         assert!(res.is_valid(), "{res:?}");
+    }
+
+    #[test]
+    fn test_verify_wide_root_with_colon_text_in_ds_object_succeeds() {
+        let mut keys = bergshamra_keys::KeysManager::new();
+        keys.add_key(bergshamra_keys::Key::new(
+            bergshamra_keys::KeyData::from_symmetric_bytes(
+                kryptering::KeyAlgorithm::Hmac,
+                b"0123456789abcdef0123456789abcdef",
+            )
+            .unwrap(),
+            bergshamra_keys::KeyUsage::Any,
+        ));
+        let ctx = DsigContext::new(keys);
+
+        let ns_count = crate::wrapper::MAX_WRAPPER_PARSE_NS + 44; // 300 unused root declarations
+        let mut root_open =
+            String::from(r#"<Root Id="root-1" xmlns:ds="http://www.w3.org/2000/09/xmldsig#""#);
+        for i in 0..ns_count {
+            root_open.push_str(&format!(r#" xmlns:p{i}="urn:unused:{i}""#));
+        }
+        root_open.push('>');
+        let payload = format!("{root_open}<Body>hello</Body></Root>");
+
+        let colon_text: String = (0..ns_count)
+            .map(|i| format!("p{i}:x"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let object_xml = format!(
+            r#"<ds:Object MimeType="{colon_text}">{colon_text}<!-- {colon_text} --><![CDATA[{colon_text}]]></ds:Object>"#
+        );
+
+        for c14n_alg in [algorithm::C14N, algorithm::EXC_C14N] {
+            let options = crate::sign::EnvelopedSignatureOptions::new(
+                Some("root-1"),
+                algorithm::HMAC_SHA256,
+                algorithm::SHA256,
+                c14n_alg,
+                None,
+            );
+            let signed = crate::sign::sign_enveloped_xml(&ctx, &payload, options)
+                .expect("sign payload with 300 root namespaces");
+
+            // Adding an unsigned `<ds:Object>` inside `<ds:Signature>` (outside
+            // `<ds:SignedInfo>` and stripped by the enveloped transform) with
+            // 300 colon-separated tokens in text/comments/CDATA/attributes must
+            // still verify cleanly via both streaming verify and fragment planning.
+            let with_object = signed.replacen(
+                "</ds:Signature>",
+                &format!("{object_xml}</ds:Signature>"),
+                1,
+            );
+
+            let res = verify(&ctx, &with_object)
+                .expect("colon-separated text in ds:Object must not reject valid signature");
+            assert!(res.is_valid(), "c14n={c14n_alg}: {res:?}");
+
+            let sig_info = bergshamra_c14n::stream::inspect_enveloped_signature(
+                &with_object,
+                &["Id", "ID", "id", "AssertionID"],
+            )
+            .expect("inspect enveloped signature");
+            let sig_fragment = &with_object[sig_info.sig_range.clone()];
+            let plan = plan_enveloped_signature_fragment(
+                &ctx,
+                sig_fragment,
+                sig_info.root_node_index,
+                sig_info.sig_node_index,
+                &sig_info.root_ids,
+                &sig_info.root_ns_decls,
+                sig_info.root_has_xml_attrs,
+            )
+            .expect("fragment planner must accept ds:Object colon text");
+            assert!(!plan.wrapped_sig_xml.contains("xmlns:p0="));
+            assert_eq!(plan.extra_root_ns_decls.len(), ns_count + 1);
+
+            let stream_opts = bergshamra_c14n::stream::StreamOptions {
+                mode: if plan.exclusive {
+                    C14nMode::Exclusive
+                } else {
+                    C14nMode::Inclusive
+                },
+                inclusive_prefixes: &[],
+                emit_comments: plan.emit_comments,
+                include_top_level_misc: plan.include_top_level_misc,
+                skip_range: Some(sig_info.sig_range.clone()),
+                id_attrs: &["Id", "ID", "id", "AssertionID"],
+                initial_ids: &[],
+                expected_root_id: None,
+            };
+            let (digest, sinfo) = crate::digest_sink::compute_digest_streaming(
+                &plan.digest_uri,
+                with_object.len(),
+                |sink| {
+                    bergshamra_c14n::stream::try_stream_canonicalize(
+                        &with_object,
+                        &stream_opts,
+                        sink,
+                    )
+                },
+                |sink| {
+                    bergshamra_c14n::stream::try_stream_canonicalize(
+                        &with_object,
+                        &stream_opts,
+                        sink,
+                    )
+                },
+            )
+            .expect("compute digest");
+            assert!(sinfo.is_some());
+            let frag_res = verify_enveloped_signature_with_digest(&ctx, &plan, &digest)
+                .expect("verify fragment");
+            assert!(
+                frag_res.is_valid(),
+                "fragment verify c14n={c14n_alg}: {frag_res:?}"
+            );
+        }
     }
 }

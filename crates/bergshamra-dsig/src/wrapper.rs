@@ -14,7 +14,7 @@
 
 use bergshamra_core::Error;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uppsala::{Attribute, Document, QName};
 
 /// Maximum number of inherited root namespace declarations placed on `<_bwrap>`
@@ -36,24 +36,199 @@ fn is_xml_char(c: char) -> bool {
 }
 
 #[inline]
-fn is_prefix_delimiter(b: u8) -> bool {
-    matches!(
-        b,
-        b'<' | b'>'
-            | b'/'
-            | b'='
-            | b'"'
-            | b'\''
-            | b' '
-            | b'\t'
-            | b'\r'
-            | b'\n'
-            | b'?'
-            | b'!'
-            | b'&'
-            | b';'
-            | b':'
-    )
+fn is_xml_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+#[inline]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Collect root namespace prefixes actually inherited by element or attribute
+/// QNames inside `sig_xml` in a single O(|sig_xml|) markup scan.
+///
+/// Text nodes, comments (`<!--...-->`), CDATA sections (`<![CDATA[...]]>`),
+/// processing instructions (`<?...?>`), attribute values, and prefixes locally
+/// shadowed by `xmlns:p="..."` inside `sig_xml` are ignored so colon-separated
+/// content outside QNames never consumes `MAX_WRAPPER_PARSE_NS`.
+fn collect_inherited_qname_prefixes<'a>(
+    sig_xml: &'a str,
+    root_prefixes: &HashSet<&str>,
+) -> HashSet<&'a str> {
+    let mut referenced: HashSet<&'a str> = HashSet::new();
+    let mut local_counts: HashMap<&'a str, usize> = HashMap::new();
+    let mut scope_stack: Vec<Vec<&'a str>> = Vec::new();
+    let mut tag_prefixes: Vec<&'a str> = Vec::new();
+
+    let bytes = sig_xml.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(rel) = bytes[pos..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        pos += rel;
+        let rest = &bytes[pos..];
+
+        if rest.starts_with(b"<!--") {
+            let Some(end) = find_subslice(&bytes[pos + 4..], b"-->") else {
+                break;
+            };
+            pos += 4 + end + 3;
+            continue;
+        }
+        if rest.starts_with(b"<![CDATA[") {
+            let Some(end) = find_subslice(&bytes[pos + 9..], b"]]>") else {
+                break;
+            };
+            pos += 9 + end + 3;
+            continue;
+        }
+        if rest.starts_with(b"<?") {
+            let Some(end) = find_subslice(&bytes[pos + 2..], b"?>") else {
+                break;
+            };
+            pos += 2 + end + 2;
+            continue;
+        }
+        if rest.starts_with(b"</") {
+            if let Some(frame) = scope_stack.pop() {
+                for pfx in frame {
+                    if let Some(count) = local_counts.get_mut(pfx) {
+                        *count -= 1;
+                        if *count == 0 {
+                            local_counts.remove(pfx);
+                        }
+                    }
+                }
+            }
+            let Some(end) = bytes[pos + 2..].iter().position(|&b| b == b'>') else {
+                break;
+            };
+            pos += 2 + end + 1;
+            continue;
+        }
+        if rest.starts_with(b"<!") {
+            let Some(end) = bytes[pos + 2..].iter().position(|&b| b == b'>') else {
+                break;
+            };
+            pos += 2 + end + 1;
+            continue;
+        }
+
+        // Start tag: `<QName (S AttrName S? = S? AttrVal)* S? /?>`
+        pos += 1;
+        let name_start = pos;
+        while pos < bytes.len()
+            && !is_xml_ws(bytes[pos])
+            && !matches!(bytes[pos], b'/' | b'>' | b'<')
+        {
+            pos += 1;
+        }
+        tag_prefixes.clear();
+        let elem_qname = &sig_xml[name_start..pos];
+        if let Some((pfx, _)) = elem_qname.split_once(':') {
+            if !pfx.is_empty() && pfx != "xml" && pfx != "xmlns" {
+                tag_prefixes.push(pfx);
+            }
+        }
+
+        let mut frame_decls: Vec<&'a str> = Vec::new();
+        let mut self_closing = false;
+
+        loop {
+            while pos < bytes.len() && is_xml_ws(bytes[pos]) {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                break;
+            }
+            match bytes[pos] {
+                b'>' => {
+                    pos += 1;
+                    break;
+                }
+                b'/' => {
+                    self_closing = true;
+                    pos += 1;
+                    if bytes.get(pos) == Some(&b'>') {
+                        pos += 1;
+                    }
+                    break;
+                }
+                b'<' => break,
+                _ => {}
+            }
+
+            let attr_start = pos;
+            while pos < bytes.len()
+                && !is_xml_ws(bytes[pos])
+                && !matches!(bytes[pos], b'=' | b'/' | b'>' | b'<' | b'"' | b'\'')
+            {
+                pos += 1;
+            }
+            if attr_start == pos {
+                // Unexpected delimiter inside malformed start tag; advance to
+                // guarantee termination and let `uppsala::parse` reject it.
+                pos += 1;
+                continue;
+            }
+
+            let attr_qname = &sig_xml[attr_start..pos];
+            if let Some((pfx, local)) = attr_qname.split_once(':') {
+                if pfx == "xmlns" {
+                    if !local.is_empty() {
+                        frame_decls.push(local);
+                    }
+                } else if !pfx.is_empty() && pfx != "xml" {
+                    tag_prefixes.push(pfx);
+                }
+            }
+
+            while pos < bytes.len() && is_xml_ws(bytes[pos]) {
+                pos += 1;
+            }
+            if bytes.get(pos) == Some(&b'=') {
+                pos += 1;
+                while pos < bytes.len() && is_xml_ws(bytes[pos]) {
+                    pos += 1;
+                }
+                if let Some(&quote @ (b'"' | b'\'')) = bytes.get(pos) {
+                    pos += 1;
+                    let Some(rel_end) = bytes[pos..].iter().position(|&b| b == quote) else {
+                        pos = bytes.len();
+                        break;
+                    };
+                    pos += rel_end + 1;
+                }
+            }
+        }
+
+        // Local `xmlns:p="..."` bindings apply to the declaring element's own
+        // name and attributes as well as its descendants.
+        for &pfx in &frame_decls {
+            *local_counts.entry(pfx).or_insert(0) += 1;
+        }
+        for &pfx in &tag_prefixes {
+            if !local_counts.contains_key(pfx) && root_prefixes.contains(pfx) {
+                referenced.insert(pfx);
+            }
+        }
+        if self_closing {
+            for pfx in frame_decls {
+                if let Some(count) = local_counts.get_mut(pfx) {
+                    *count -= 1;
+                    if *count == 0 {
+                        local_counts.remove(pfx);
+                    }
+                }
+            }
+        } else {
+            scope_stack.push(frame_decls);
+        }
+    }
+
+    referenced
 }
 
 /// Prepared `<_bwrap>` payload ready for `uppsala::parse` plus the remaining
@@ -152,26 +327,7 @@ pub(crate) fn prepare_wrapped_signature(
         }
     }
 
-    // Collect a guaranteed superset of prefixes referenced by element or
-    // attribute QNames inside `sig_xml` in a single O(|sig_xml|) pass.
-    // Every QName prefix immediately precedes `:` and is bounded on the left by
-    // an ASCII XML delimiter (`<`, `/`, whitespace, etc.).
-    let mut referenced: HashSet<&str> = HashSet::new();
-    let bytes = sig_xml.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b':' {
-            let mut start = i;
-            while start > 0 && !is_prefix_delimiter(bytes[start - 1]) {
-                start -= 1;
-            }
-            if start < i {
-                let cand = &sig_xml[start..i];
-                if seen_prefixes.contains(cand) {
-                    referenced.insert(cand);
-                }
-            }
-        }
-    }
+    let referenced = collect_inherited_qname_prefixes(sig_xml, &seen_prefixes);
 
     let mut inline_count = 0usize;
     let mut extra_ns_decls = Vec::new();
@@ -379,6 +535,66 @@ mod tests {
         assert!(
             matches!(err, WrapperError::TooManyReferencedNs(_)),
             "{err:?}"
+        );
+    }
+
+    #[test]
+    fn prepare_wrapped_signature_ignores_colons_outside_inherited_qnames() {
+        let count = MAX_WRAPPER_PARSE_NS + 44; // 300 unused root declarations
+        let mut decls = Vec::with_capacity(count + 1);
+        decls.push((
+            "ds".to_owned(),
+            "http://www.w3.org/2000/09/xmldsig#".to_owned(),
+        ));
+        for i in 0..count {
+            decls.push((format!("p{i}"), format!("urn:ns:{i}")));
+        }
+
+        let colon_list: String = (0..count)
+            .map(|i| format!("p{i}:x"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let local_elems: String = (0..count)
+            .map(|i| format!(r#"<p{i}:local xmlns:p{i}="urn:local:{i}"/>"#))
+            .collect();
+
+        // Colon-separated tokens in text, comments, CDATA, PIs, attribute
+        // values, and locally shadowed elements must NOT count toward the
+        // inherited-namespace limit; only genuinely inherited QNames (`ds`,
+        // `p7`, `p9`) should be copied onto `<_bwrap>`.
+        let sig_xml = format!(
+            concat!(
+                r#"<ds:Signature>"#,
+                r#"<ds:Object data="{colon_list}">"#,
+                r#"{colon_list}"#,
+                r#"<!-- {colon_list} -->"#,
+                r#"<![CDATA[{colon_list}]]>"#,
+                r#"<?pi {colon_list}?>"#,
+                r#"{local_elems}"#,
+                r#"<p7:real p9:attr="ok"/>"#,
+                r#"</ds:Object>"#,
+                r#"</ds:Signature>"#,
+            ),
+            colon_list = colon_list,
+            local_elems = local_elems,
+        );
+
+        let prepared = prepare_wrapped_signature(&sig_xml, &decls)
+            .expect("non-QName colon tokens must not trigger inherited-namespace limit");
+        let wrap_open = &prepared.wrapped_xml[..prepared.wrapped_xml.find('>').unwrap() + 1];
+        assert!(wrap_open.contains(r#"xmlns:ds="http://www.w3.org/2000/09/xmldsig#""#));
+        assert!(wrap_open.contains(r#"xmlns:p7="urn:ns:7""#));
+        assert!(wrap_open.contains(r#"xmlns:p9="urn:ns:9""#));
+        assert!(!wrap_open.contains("xmlns:p0="));
+        assert!(!wrap_open.contains("xmlns:p299="));
+        assert_eq!(prepared.extra_ns_decls.len(), count - 2);
+
+        let doc = parse_prepared_wrapper(&prepared.wrapped_xml, &prepared.extra_ns_decls, &[])
+            .expect("prepared wrapper must parse cleanly");
+        let root = doc.document_element().expect("wrapper root");
+        assert_eq!(
+            doc.element(root).unwrap().namespace_declarations.len(),
+            count + 1
         );
     }
 }
