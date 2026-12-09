@@ -57,12 +57,64 @@ fn entity_for(byte: u8) -> &'static [u8] {
     }
 }
 
+/// Below this length, scan byte-by-byte with an L1-resident 256-byte LUT
+/// rather than paying two `memchr` call/dispatch prologues. Most SAML/XML
+/// attribute values and short text nodes fall in this bucket.
+const SHORT_LUT_LIMIT: usize = 32;
+
+/// Non-zero for bytes that C14N must escape in text nodes: `&`, `<`, `>`, `\r`.
+static TEXT_ESC_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'&' as usize] = 1;
+    t[b'<' as usize] = 1;
+    t[b'>' as usize] = 1;
+    t[b'\r' as usize] = 1;
+    t
+};
+
+/// Non-zero for bytes that C14N must escape in attribute values:
+/// `&`, `<`, `"`, `\t`, `\n`, `\r`.
+static ATTR_ESC_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'&' as usize] = 1;
+    t[b'<' as usize] = 1;
+    t[b'"' as usize] = 1;
+    t[b'\t' as usize] = 1;
+    t[b'\n' as usize] = 1;
+    t[b'\r' as usize] = 1;
+    t
+};
+
 /// Escape text node content per C14N rules and append it to `out`.
 ///
 /// The output is UTF-8 bytes. The sink receives unmodified clean runs and C14N
 /// entity byte sequences for `&`, `<`, `>`, and carriage returns.
+#[inline]
 pub fn escape_text_into<W: C14nSink>(out: &mut W, s: &str) {
     let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    if bytes.len() < SHORT_LUT_LIMIT {
+        let mut last = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if TEXT_ESC_LUT[b as usize] != 0 {
+                if i > last {
+                    out.write(&bytes[last..i]);
+                }
+                out.write(entity_for(b));
+                last = i + 1;
+            }
+        }
+        if last < bytes.len() {
+            out.write(&bytes[last..]);
+        }
+        return;
+    }
+    escape_text_long_into(out, bytes);
+}
+
+fn escape_text_long_into<W: C14nSink>(out: &mut W, bytes: &[u8]) {
     out.reserve(bytes.len());
     // Fast path: no carriage return (the rare 4th needle), so the only specials
     // are `& < >` — exactly `memchr3`'s three. Otherwise use the full-needle
@@ -72,7 +124,9 @@ pub fn escape_text_into<W: C14nSink>(out: &mut W, s: &str) {
         let mut last = 0;
         while let Some(rel) = memchr3(b'&', b'<', b'>', &bytes[i..]) {
             let pos = i + rel;
-            out.write(&bytes[last..pos]);
+            if pos > last {
+                out.write(&bytes[last..pos]);
+            }
             out.write(entity_for(bytes[pos]));
             last = pos + 1;
             i = pos + 1;
@@ -82,7 +136,9 @@ pub fn escape_text_into<W: C14nSink>(out: &mut W, s: &str) {
                 return;
             }
         }
-        out.write(&bytes[last..]);
+        if last < bytes.len() {
+            out.write(&bytes[last..]);
+        }
     } else {
         push_text_bytes(out, bytes);
     }
@@ -108,8 +164,32 @@ fn push_text_bytes<W: C14nSink>(out: &mut W, bytes: &[u8]) {
 /// In addition to the text-node escapes, this also escapes `"`, tab, and line
 /// feed. Attribute normalization happens during XML parsing; these control
 /// bytes generally appear only when they came from character references.
+#[inline]
 pub fn escape_attr_into<W: C14nSink>(out: &mut W, s: &str) {
     let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    if bytes.len() < SHORT_LUT_LIMIT {
+        let mut last = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if ATTR_ESC_LUT[b as usize] != 0 {
+                if i > last {
+                    out.write(&bytes[last..i]);
+                }
+                out.write(entity_for(b));
+                last = i + 1;
+            }
+        }
+        if last < bytes.len() {
+            out.write(&bytes[last..]);
+        }
+        return;
+    }
+    escape_attr_long_into(out, bytes);
+}
+
+fn escape_attr_long_into<W: C14nSink>(out: &mut W, bytes: &[u8]) {
     out.reserve(bytes.len());
     // Fast path: no tab/newline/CR (the rare extra needles — normalised away on
     // parse unless they came from numeric refs), so the only specials are
@@ -119,7 +199,9 @@ pub fn escape_attr_into<W: C14nSink>(out: &mut W, s: &str) {
         let mut last = 0;
         while let Some(rel) = memchr3(b'&', b'<', b'"', &bytes[i..]) {
             let pos = i + rel;
-            out.write(&bytes[last..pos]);
+            if pos > last {
+                out.write(&bytes[last..pos]);
+            }
             out.write(entity_for(bytes[pos]));
             last = pos + 1;
             i = pos + 1;
@@ -128,7 +210,9 @@ pub fn escape_attr_into<W: C14nSink>(out: &mut W, s: &str) {
                 return;
             }
         }
-        out.write(&bytes[last..]);
+        if last < bytes.len() {
+            out.write(&bytes[last..]);
+        }
     } else {
         push_attr_bytes(out, bytes);
     }

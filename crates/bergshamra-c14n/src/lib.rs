@@ -18,6 +18,7 @@ pub mod exclusive;
 pub mod inclusive;
 pub mod inclusive11;
 pub mod render;
+pub mod stream;
 
 use bergshamra_core::{algorithm, Error};
 use bergshamra_xml::NodeSet;
@@ -161,6 +162,36 @@ pub fn canonicalize<S: AsRef<str>>(
     node_set: Option<&NodeSet>,
     inclusive_prefixes: &[S],
 ) -> Result<Vec<u8>, Error> {
+    if node_set.is_none()
+        && matches!(
+            mode,
+            C14nMode::Exclusive
+                | C14nMode::ExclusiveWithComments
+                | C14nMode::Inclusive
+                | C14nMode::InclusiveWithComments
+        )
+    {
+        let incl: Vec<&str> = inclusive_prefixes.iter().map(AsRef::as_ref).collect();
+        let cap = if mode.is_exclusive() {
+            xml.len().saturating_add(xml.len() / 8)
+        } else {
+            xml.len().saturating_add(xml.len() / 32)
+        };
+        let mut output = Vec::with_capacity(cap);
+        let opts = stream::StreamOptions {
+            mode,
+            inclusive_prefixes: &incl,
+            emit_comments: mode.with_comments(),
+            include_top_level_misc: true,
+            skip_range: None,
+            id_attrs: &[],
+            initial_ids: &[],
+            expected_root_id: None,
+        };
+        if stream::try_stream_canonicalize(xml, &opts, &mut output)?.is_some() {
+            return Ok(output);
+        }
+    }
     let doc = uppsala::parse(xml).map_err(|e| Error::XmlParse(e.to_string()))?;
     canonicalize_doc(&doc, mode, node_set, inclusive_prefixes)
 }
@@ -307,6 +338,28 @@ mod tests {
 
     const XML: &str = r#"<Root xmlns="urn:x"><A><B>text</B></A><C>more</C></Root>"#;
 
+    #[test]
+    fn invalid_dom_name_is_rejected_before_writing() {
+        let compact = uppsala::parse(r#"<r xmlns:p="urn:p"><p:1bad/></r>"#).unwrap();
+        let mut mutable = Document::new();
+        let root = mutable.create_element(uppsala::QName::local("r"));
+        let child = mutable.create_element(uppsala::QName::local("1bad"));
+        mutable.append_child(mutable.root(), root);
+        mutable.append_child(root, child);
+        for doc in [&compact, &mutable] {
+            for mode in [
+                C14nMode::Inclusive,
+                C14nMode::Inclusive11,
+                C14nMode::Exclusive,
+            ] {
+                let mut sink = RecordingSink::default();
+                let result = canonicalize_doc_to::<&str, _>(doc, mode, None, &[], &mut sink);
+                assert!(matches!(result, Err(Error::XmlParse(_))));
+                assert!(sink.bytes.is_empty());
+            }
+        }
+    }
+
     fn canonicalize_recording(node_set: Option<&NodeSet>) -> RecordingSink {
         let doc = uppsala::parse(XML).expect("fixture must parse");
         let mut sink = RecordingSink::default();
@@ -448,6 +501,51 @@ mod tests {
                 sink.reserved
             );
             assert!(sink.bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn canonicalize_programmatic_dom_allows_empty_attribute_prefix() {
+        use std::borrow::Cow;
+        use uppsala::{Attribute, Document, QName};
+
+        const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+
+        let mut doc = Document::new();
+        let root = doc.create_element(QName::local("Root"));
+        doc.append_child(doc.root(), root);
+        {
+            let el = doc.element_mut(root).unwrap();
+            el.attributes.push(Attribute {
+                name: QName {
+                    namespace_uri: None,
+                    prefix: Some(Cow::Borrowed("")),
+                    local_name: Cow::Borrowed("foo"),
+                },
+                value: Cow::Borrowed("bar"),
+            });
+            el.attributes.push(Attribute {
+                name: QName {
+                    namespace_uri: Some(Cow::Borrowed(XML_NS)),
+                    prefix: Some(Cow::Borrowed("")),
+                    local_name: Cow::Borrowed("lang"),
+                },
+                value: Cow::Borrowed("en"),
+            });
+        }
+
+        for mode in [
+            C14nMode::Inclusive,
+            C14nMode::Inclusive11,
+            C14nMode::Exclusive,
+        ] {
+            let out = canonicalize_doc(&doc, mode, None, &[] as &[&str])
+                .expect("empty stored attribute prefix must canonicalize cleanly");
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                r#"<Root foo="bar" xml:lang="en"></Root>"#,
+                "mode={mode:?}"
+            );
         }
     }
 }

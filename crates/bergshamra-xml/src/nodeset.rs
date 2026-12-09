@@ -23,7 +23,7 @@ use rustc_hash::FxHashSet;
 /// Hasher choice for node-index sets: `usize` arena indexes are SipHash's
 /// worst case; FxHash is the standard non-adversarial choice (uv lesson 05).
 pub type NodeIdSet = FxHashSet<usize>;
-use uppsala::{Document, NodeId, NodeKind};
+use uppsala::{Document, NodeId};
 
 /// The storage and interpretation mode for a [`NodeSet`].
 ///
@@ -523,25 +523,25 @@ fn merge_ns_visible_subtract(
     }
 }
 
-/// Collect all nodes in a subtree into a HashSet.
+/// Collect all nodes in a subtree into a HashSet without materializing views.
 fn collect_subtree(id: NodeId, doc: &Document<'_>, set: &mut NodeIdSet, include_comments: bool) {
-    if !include_comments && matches!(doc.node_kind(id), Some(NodeKind::Comment(_))) {
+    if !include_comments && doc.node_kind_tag_of(id) == Some(uppsala::NodeKindTag::Comment) {
         return;
     }
     set.insert(id.index());
 
-    for child in doc.children(id) {
+    for child in doc.children_iter(id) {
         collect_subtree(child, doc, set, include_comments);
     }
 }
 
-/// Collect every comment node in the document.
+/// Collect every comment node in the document without materializing views.
 ///
 /// Used as the exclusion list for compact "all nodes except comments" sets.
 fn collect_comment_ids(doc: &Document<'_>) -> NodeIdSet {
     let mut nodes = NodeIdSet::default();
     for id in doc.descendants(doc.root()) {
-        if matches!(doc.node_kind(id), Some(NodeKind::Comment(_))) {
+        if doc.node_kind_tag_of(id) == Some(uppsala::NodeKindTag::Comment) {
             nodes.insert(id.index());
         }
     }
@@ -568,6 +568,7 @@ fn collect_document_child_exclusions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uppsala::NodeKind;
 
     fn ids(values: &[usize]) -> NodeIdSet {
         values.iter().copied().collect()

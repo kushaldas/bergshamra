@@ -16,6 +16,7 @@ use crate::render::{Attr, NsDecl};
 use crate::{escape, C14nSink};
 use bergshamra_core::Error;
 use bergshamra_xml::nodeset::NodeSet;
+use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use uppsala::{Document, NodeId, NodeKind};
@@ -91,6 +92,10 @@ pub fn canonicalize_with_options_to<W: C14nSink>(
     c14n11_mode: bool,
     output: &mut W,
 ) -> Result<(), Error> {
+    bergshamra_xml::document::validate_document_qnames(doc)?;
+    if !c14n11_mode && !node_set.is_some_and(|ns| ns.has_ns_visible()) {
+        return fast_inclusive_canonicalize_to(doc, with_comments, node_set, output);
+    }
     let mut ctx = C14nContext {
         doc,
         with_comments,
@@ -99,6 +104,543 @@ pub fn canonicalize_with_options_to<W: C14nSink>(
     };
     let mut inscope_ns = BTreeMap::new();
     ctx.process_node(doc.root(), output, &mut inscope_ns, &BTreeMap::new())
+}
+
+#[derive(Clone, Copy)]
+struct IncAttr<'a> {
+    ns_uri: &'a str,
+    prefix: Option<&'a str>,
+    local_name: &'a str,
+    value: &'a str,
+}
+
+impl IncAttr<'_> {
+    #[inline(always)]
+    fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+        match (self.ns_uri.is_empty(), other.ns_uri.is_empty()) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (true, true) => self.local_name.cmp(other.local_name),
+            (false, false) => self
+                .ns_uri
+                .cmp(other.ns_uri)
+                .then_with(|| self.local_name.cmp(other.local_name)),
+        }
+    }
+
+    #[inline]
+    fn write_to<W: C14nSink>(&self, output: &mut W) {
+        output.write_byte(b' ');
+        if let Some(p) = self.prefix {
+            output.write(p.as_bytes());
+            output.write_byte(b':');
+        }
+        output.write(self.local_name.as_bytes());
+        output.write(b"=\"");
+        escape::escape_attr_into(output, self.value);
+        output.write_byte(b'"');
+    }
+}
+
+#[inline]
+fn sort_inc_attrs(attrs: &mut [IncAttr<'_>]) {
+    let len = attrs.len();
+    if len <= 1 {
+        return;
+    }
+    if len <= 8 {
+        for i in 1..len {
+            let mut j = i;
+            while j > 0 && attrs[j].cmp_key(&attrs[j - 1]) == std::cmp::Ordering::Less {
+                attrs.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+    } else {
+        attrs.sort_unstable_by(|a, b| a.cmp_key(b));
+    }
+}
+
+const PREFIX_MAP_THRESHOLD: usize = 16;
+
+struct IncPrefixTable<'a> {
+    prefixes: Vec<&'a str>,
+    prefix_map: Option<FxHashMap<&'a str, usize>>,
+    inscope: Vec<Option<&'a str>>,
+    rendered: Vec<Option<&'a str>>,
+    no_decl_mask: u64,
+    /// Active slots >= 64 that currently require an `xmlns` declaration.
+    pending_high: Vec<usize>,
+    /// For `slot >= 64`, `pending_high_pos[slot - 64]` is its index in
+    /// `pending_high`, or `u32::MAX` if not pending.
+    pending_high_pos: Vec<u32>,
+    inscope_undo: Vec<(usize, Option<&'a str>)>,
+    rendered_undo: Vec<(usize, Option<&'a str>)>,
+}
+
+impl<'a> IncPrefixTable<'a> {
+    fn new() -> Self {
+        let mut prefixes = Vec::with_capacity(32);
+        prefixes.push("");
+        let mut inscope = Vec::with_capacity(32);
+        inscope.push(None);
+        let mut rendered = Vec::with_capacity(32);
+        rendered.push(None);
+        Self {
+            prefixes,
+            prefix_map: None,
+            inscope,
+            rendered,
+            no_decl_mask: u64::MAX,
+            pending_high: Vec::new(),
+            pending_high_pos: Vec::new(),
+            inscope_undo: Vec::with_capacity(64),
+            rendered_undo: Vec::with_capacity(64),
+        }
+    }
+
+    #[inline]
+    fn intern(&mut self, prefix: &'a str) -> usize {
+        if prefix.is_empty() {
+            return 0;
+        }
+        if let Some(ref map) = self.prefix_map {
+            if let Some(&idx) = map.get(prefix) {
+                return idx;
+            }
+        } else {
+            let p_bytes = prefix.as_bytes();
+            let p_len = p_bytes.len();
+            let p_first = p_bytes[0];
+            for (idx, &p) in self.prefixes.iter().enumerate().skip(1) {
+                let b = p.as_bytes();
+                if b.len() == p_len && b[0] == p_first && b == p_bytes {
+                    return idx;
+                }
+            }
+        }
+        let slot = self.prefixes.len();
+        self.prefixes.push(prefix);
+        self.inscope.push(None);
+        self.rendered.push(None);
+        if slot >= 64 {
+            self.pending_high_pos.push(u32::MAX);
+        }
+        if let Some(ref mut map) = self.prefix_map {
+            map.insert(prefix, slot);
+        } else if self.prefixes.len() > PREFIX_MAP_THRESHOLD {
+            let mut map =
+                FxHashMap::with_capacity_and_hasher(self.prefixes.len() * 2, Default::default());
+            for (idx, &p) in self.prefixes.iter().enumerate().skip(1) {
+                map.insert(p, idx);
+            }
+            self.prefix_map = Some(map);
+        }
+        self.update_mask_bit(slot);
+        slot
+    }
+
+    #[inline(always)]
+    fn update_mask_bit(&mut self, slot: usize) {
+        let no_decl = if self.prefixes[slot] == "xml" {
+            true
+        } else {
+            match self.inscope[slot] {
+                Some(uri) => self.rendered[slot] == Some(uri),
+                None => {
+                    if slot == 0 {
+                        !self.rendered[0].is_some_and(|u| !u.is_empty())
+                    } else {
+                        true
+                    }
+                }
+            }
+        };
+        if slot < 64 {
+            if no_decl {
+                self.no_decl_mask |= 1u64 << slot;
+            } else {
+                self.no_decl_mask &= !(1u64 << slot);
+            }
+        } else {
+            let hi = slot - 64;
+            let pos = self.pending_high_pos[hi];
+            if !no_decl {
+                if pos == u32::MAX {
+                    self.pending_high_pos[hi] = self.pending_high.len() as u32;
+                    self.pending_high.push(slot);
+                }
+            } else if pos != u32::MAX {
+                let idx = pos as usize;
+                self.pending_high.swap_remove(idx);
+                if idx < self.pending_high.len() {
+                    let moved_slot = self.pending_high[idx];
+                    self.pending_high_pos[moved_slot - 64] = idx as u32;
+                }
+                self.pending_high_pos[hi] = u32::MAX;
+            }
+        }
+    }
+
+    #[inline]
+    fn push_inscope(&mut self, prefix: &'a str, uri: &'a str) {
+        if prefix == "xml" {
+            return;
+        }
+        let slot = self.intern(prefix);
+        let new_val = if uri.is_empty() { None } else { Some(uri) };
+        let prev = self.inscope[slot];
+        self.inscope_undo.push((slot, prev));
+        self.inscope[slot] = new_val;
+        self.update_mask_bit(slot);
+    }
+
+    #[inline]
+    fn pop_inscope(&mut self, mark: usize) {
+        while self.inscope_undo.len() > mark {
+            if let Some((slot, prev)) = self.inscope_undo.pop() {
+                self.inscope[slot] = prev;
+                self.update_mask_bit(slot);
+            }
+        }
+    }
+
+    #[inline]
+    fn push_rendered(&mut self, slot: usize, uri: &'a str) {
+        let prev = self.rendered[slot];
+        self.rendered_undo.push((slot, prev));
+        self.rendered[slot] = Some(uri);
+        self.update_mask_bit(slot);
+    }
+
+    #[inline]
+    fn pop_rendered(&mut self, mark: usize) {
+        while self.rendered_undo.len() > mark {
+            if let Some((slot, prev)) = self.rendered_undo.pop() {
+                self.rendered[slot] = prev;
+                self.update_mask_bit(slot);
+            }
+        }
+    }
+
+    #[inline]
+    fn collect_needed_decls(&self, out: &mut Vec<(usize, &'a str, &'a str)>) {
+        if self.no_decl_mask == u64::MAX && self.pending_high.is_empty() {
+            return;
+        }
+        let count = self.prefixes.len();
+        let mut pending = !self.no_decl_mask;
+        while pending != 0 {
+            let slot = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            if slot < count {
+                if let Some(decl) = self.needed_decl_slow(slot) {
+                    out.push((slot, decl.0, decl.1));
+                }
+            }
+        }
+        for &slot in &self.pending_high {
+            if let Some(decl) = self.needed_decl_slow(slot) {
+                out.push((slot, decl.0, decl.1));
+            }
+        }
+    }
+
+    #[inline]
+    fn needed_decl_slow(&self, slot: usize) -> Option<(&'a str, &'a str)> {
+        if self.prefixes[slot] == "xml" {
+            return None;
+        }
+        match self.inscope[slot] {
+            Some(uri) => {
+                if self.rendered[slot] != Some(uri) {
+                    Some((self.prefixes[slot], uri))
+                } else {
+                    None
+                }
+            }
+            None if slot == 0 => {
+                if self.rendered[0].is_some_and(|u| !u.is_empty()) {
+                    Some(("", ""))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+}
+
+struct FastIncC14n<'a, 'doc> {
+    doc: &'a Document<'doc>,
+    with_comments: bool,
+    node_set: Option<&'a NodeSet>,
+    attrs_excluded: bool,
+    ns: IncPrefixTable<'a>,
+    ns_decls_buf: Vec<(usize, &'a str, &'a str)>,
+    attrs_buf: Vec<IncAttr<'a>>,
+}
+
+fn fast_inclusive_canonicalize_to<W: C14nSink>(
+    doc: &Document<'_>,
+    with_comments: bool,
+    node_set: Option<&NodeSet>,
+    output: &mut W,
+) -> Result<(), Error> {
+    let attrs_excluded = node_set.is_some_and(|ns| ns.excludes_attrs());
+    let mut ctx = FastIncC14n {
+        doc,
+        with_comments,
+        node_set,
+        attrs_excluded,
+        ns: IncPrefixTable::new(),
+        ns_decls_buf: Vec::with_capacity(16),
+        attrs_buf: Vec::with_capacity(16),
+    };
+    ctx.process_node(doc.root(), false, output)
+}
+
+impl<'a, 'doc> FastIncC14n<'a, 'doc> {
+    #[inline(always)]
+    fn is_visible(&self, id: NodeId) -> bool {
+        match self.node_set {
+            None => true,
+            Some(ns) => ns.contains_id(id),
+        }
+    }
+
+    fn process_node<W: C14nSink>(
+        &mut self,
+        id: NodeId,
+        parent_elem_visible: bool,
+        output: &mut W,
+    ) -> Result<(), Error> {
+        use uppsala::NodeKindTag;
+        match self.doc.node_kind_tag_of(id) {
+            Some(NodeKindTag::Document) => {
+                for child in self.doc.children_iter(id) {
+                    self.process_node(child, false, output)?;
+                }
+            }
+            Some(NodeKindTag::Element) => {
+                let inscope_mark = self.ns.inscope_undo.len();
+                if self.doc.has_own_ns_decls(id) {
+                    self.doc.for_each_ns_decl(id, |prefix, uri| {
+                        self.ns.push_inscope(prefix, uri);
+                    });
+                }
+                let res = self.process_element(id, parent_elem_visible, output);
+                self.ns.pop_inscope(inscope_mark);
+                res?;
+            }
+            Some(NodeKindTag::Text) | Some(NodeKindTag::CData) => {
+                if self.is_visible(id) {
+                    if let Some(text) = self.doc.text_content(id) {
+                        escape::escape_text_into(output, text);
+                    }
+                }
+            }
+            Some(NodeKindTag::Comment) => {
+                if self.with_comments && self.is_visible(id) {
+                    if let Some(text) = self.doc.comment_text(id) {
+                        let parent_is_root = self.doc.parent(id).is_some_and(|p| {
+                            self.doc.node_kind_tag_of(p) == Some(NodeKindTag::Document)
+                        });
+                        if parent_is_root && has_preceding_element_fast(self.doc, id) {
+                            output.write_byte(b'\n');
+                        }
+                        output.write(b"<!--");
+                        output.write(text.as_bytes());
+                        output.write(b"-->");
+                        if parent_is_root && has_following_element_fast(self.doc, id) {
+                            output.write_byte(b'\n');
+                        }
+                    }
+                }
+            }
+            Some(NodeKindTag::ProcessingInstruction) if self.is_visible(id) => {
+                if let Some((target, data)) = self.doc.pi_parts(id) {
+                    let parent_is_root = self.doc.parent(id).is_some_and(|p| {
+                        self.doc.node_kind_tag_of(p) == Some(NodeKindTag::Document)
+                    });
+                    if parent_is_root && has_preceding_element_fast(self.doc, id) {
+                        output.write_byte(b'\n');
+                    }
+                    output.write(b"<?");
+                    output.write(target.as_bytes());
+                    if let Some(value) = data {
+                        if !value.is_empty() {
+                            output.write_byte(b' ');
+                            escape::escape_pi_into(output, value);
+                        }
+                    }
+                    output.write(b"?>");
+                    if parent_is_root && has_following_element_fast(self.doc, id) {
+                        output.write_byte(b'\n');
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn process_element<W: C14nSink>(
+        &mut self,
+        id: NodeId,
+        parent_elem_visible: bool,
+        output: &mut W,
+    ) -> Result<(), Error> {
+        if !self.is_visible(id) {
+            for child in self.doc.children_iter(id) {
+                self.process_node(child, false, output)?;
+            }
+            return Ok(());
+        }
+
+        let (_, elem_prefix, local_name) = self
+            .doc
+            .element_qname_parts(id)
+            .ok_or_else(|| Error::Canonicalization(format!("node {id:?} is not an element")))?;
+
+        self.ns_decls_buf.clear();
+        self.ns.collect_needed_decls(&mut self.ns_decls_buf);
+        if self.ns_decls_buf.len() > 1 {
+            self.ns_decls_buf.sort_unstable_by(|a, b| a.1.cmp(b.1));
+        }
+
+        self.attrs_buf.clear();
+        if !self.attrs_excluded {
+            const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+            if self.doc.has_attributes(id) {
+                self.doc
+                    .for_each_attribute_full(id, |ns_uri, prefix, attr_local, value| {
+                        let effective_prefix = if let Some(uri) = ns_uri {
+                            if uri == XML_NS {
+                                Some("xml")
+                            } else {
+                                prefix.filter(|p| !p.is_empty())
+                            }
+                        } else {
+                            None
+                        };
+                        self.attrs_buf.push(IncAttr {
+                            ns_uri: ns_uri.unwrap_or(""),
+                            prefix: effective_prefix,
+                            local_name: attr_local,
+                            value,
+                        });
+                    });
+            }
+
+            // C14N 1.0 xml:* attribute inheritance when parent element is not visible
+            if self.node_set.is_some() && !parent_elem_visible {
+                self.collect_inherited_xml_attrs_fast(id);
+            }
+            sort_inc_attrs(&mut self.attrs_buf);
+        }
+
+        // Emit start tag
+        output.write_byte(b'<');
+        if let Some(p) = elem_prefix {
+            output.write(p.as_bytes());
+            output.write_byte(b':');
+        }
+        output.write(local_name.as_bytes());
+
+        let rendered_mark = self.ns.rendered_undo.len();
+        if !self.ns_decls_buf.is_empty() {
+            for i in 0..self.ns_decls_buf.len() {
+                let (slot, pfx, uri) = self.ns_decls_buf[i];
+                output.write(b" xmlns");
+                if !pfx.is_empty() {
+                    output.write_byte(b':');
+                    output.write(pfx.as_bytes());
+                }
+                output.write(b"=\"");
+                escape::escape_attr_into(output, uri);
+                output.write_byte(b'"');
+                self.ns.push_rendered(slot, uri);
+            }
+        }
+
+        for attr in &self.attrs_buf {
+            attr.write_to(output);
+        }
+        output.write_byte(b'>');
+
+        let mut child_res = Ok(());
+        for child in self.doc.children_iter(id) {
+            if let Err(e) = self.process_node(child, true, output) {
+                child_res = Err(e);
+                break;
+            }
+        }
+        self.ns.pop_rendered(rendered_mark);
+        child_res?;
+
+        output.write(b"</");
+        if let Some(p) = elem_prefix {
+            output.write(p.as_bytes());
+            output.write_byte(b':');
+        }
+        output.write(local_name.as_bytes());
+        output.write_byte(b'>');
+        Ok(())
+    }
+
+    /// Collect each inherited XML attribute once, giving the nearest binding precedence.
+    fn collect_inherited_xml_attrs_fast(&mut self, id: NodeId) {
+        const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+        // Seed with local overrides before walking ancestors from nearest to farthest.
+        let mut seen: BTreeSet<_> = self
+            .attrs_buf
+            .iter()
+            .filter(|attr| attr.ns_uri == XML_NS)
+            .map(|attr| attr.local_name)
+            .collect();
+        let mut current = self.doc.parent(id);
+        while let Some(anc) = current {
+            if self.doc.node_kind_tag_of(anc) == Some(uppsala::NodeKindTag::Element)
+                && self.doc.has_attributes(anc)
+            {
+                self.doc
+                    .for_each_attribute_full(anc, |ns_uri, _prefix, local_name, value| {
+                        if ns_uri == Some(XML_NS) && seen.insert(local_name) {
+                            self.attrs_buf.push(IncAttr {
+                                ns_uri: XML_NS,
+                                prefix: Some("xml"),
+                                local_name,
+                                value,
+                            });
+                        }
+                    });
+            }
+            current = self.doc.parent(anc);
+        }
+    }
+}
+
+fn has_preceding_element_fast(doc: &Document<'_>, id: NodeId) -> bool {
+    let mut sib = doc.previous_sibling(id);
+    while let Some(s) = sib {
+        if doc.node_kind_tag_of(s) == Some(uppsala::NodeKindTag::Element) {
+            return true;
+        }
+        sib = doc.previous_sibling(s);
+    }
+    false
+}
+
+fn has_following_element_fast(doc: &Document<'_>, id: NodeId) -> bool {
+    let mut sib = doc.next_sibling(id);
+    while let Some(s) = sib {
+        if doc.node_kind_tag_of(s) == Some(uppsala::NodeKindTag::Element) {
+            return true;
+        }
+        sib = doc.next_sibling(s);
+    }
+    false
 }
 
 struct C14nContext<'a, 'doc> {
@@ -775,8 +1317,35 @@ mod tests {
         // <c>. The rendered binding is still in force at <c>, so no
         // declaration may be emitted there; re-emitting it would change the
         // canonical bytes and therefore every digest over such content.
-        let xml = r#"<a xmlns:p="urn:x"><b xmlns:p=""><c xmlns:p="urn:x"/></b></a>"#;
-        let doc = uppsala::parse(xml).expect("prefixed undeclaration must parse");
+        //
+        // Namespaces in XML 1.0 forbids `xmlns:p=""` at parse time (enforced by
+        // uppsala >= 0.12.2), so construct the programmatic DOM directly to
+        // keep testing the canonicalizer's handling of empty prefixed bindings.
+        let build_doc = |c_uri: &'static str| {
+            let mut doc = Document::new();
+            let a = doc.create_element(uppsala::QName::local("a"));
+            doc.element_mut(a)
+                .unwrap()
+                .namespace_declarations
+                .push((Cow::Borrowed("p"), Cow::Borrowed("urn:x")));
+            let b = doc.create_element(uppsala::QName::local("b"));
+            doc.element_mut(b)
+                .unwrap()
+                .namespace_declarations
+                .push((Cow::Borrowed("p"), Cow::Borrowed("")));
+            let c = doc.create_element(uppsala::QName::local("c"));
+            doc.element_mut(c)
+                .unwrap()
+                .namespace_declarations
+                .push((Cow::Borrowed("p"), Cow::Borrowed(c_uri)));
+            doc.append_child(b, c);
+            doc.append_child(a, b);
+            let root = doc.root();
+            doc.append_child(root, a);
+            doc
+        };
+
+        let doc = build_doc("urn:x");
         let out = canonicalize(&doc, false, None).expect("canonicalize");
         assert_eq!(
             String::from_utf8(out).unwrap(),
@@ -785,8 +1354,7 @@ mod tests {
 
         // Rebinding to a different URI after the undeclaration is a real
         // change and must still be emitted.
-        let xml = r#"<a xmlns:p="urn:x"><b xmlns:p=""><c xmlns:p="urn:y"/></b></a>"#;
-        let doc = uppsala::parse(xml).expect("prefixed undeclaration must parse");
+        let doc = build_doc("urn:y");
         let out = canonicalize(&doc, false, None).expect("canonicalize");
         assert_eq!(
             String::from_utf8(out).unwrap(),
@@ -1000,5 +1568,100 @@ mod tests {
             output,
             "<a><!-- comment0 --><!-- comment1 --><!-- comment2 --></a>"
         );
+    }
+
+    /// A large omitted attribute set is inherited once, with nearer overrides preserved.
+    #[test]
+    fn subset_inherits_many_xml_attributes() {
+        use std::fmt::Write;
+        let mut xml = String::from("<r");
+        let mut expected = String::from("<c");
+        for i in 0..2000 {
+            write!(xml, " xml:a{i:04}='root'").unwrap();
+            let value = match i {
+                0 => "child",
+                1 => "parent",
+                _ => "root",
+            };
+            write!(expected, " xml:a{i:04}=\"{value}\"").unwrap();
+        }
+        xml.push_str("><p xml:a0001='parent'><c xml:a0000='child'/></p></r>");
+        expected.push_str("></c>");
+        let doc = uppsala::parse(&xml).unwrap();
+        let parent = doc.first_child(doc.document_element().unwrap()).unwrap();
+        let subset = NodeSet::tree_without_comments(doc.first_child(parent).unwrap(), &doc);
+        assert_eq!(
+            canonicalize(&doc, false, Some(&subset)).unwrap(),
+            expected.as_bytes()
+        );
+    }
+
+    #[test]
+    fn c14n10_subset_inherits_ancestor_xml_id() {
+        // C14N 1.0 (unlike C14N 1.1) must inherit `xml:id` from omitted ancestors.
+        let doc = uppsala::parse(r#"<r xml:id="R"><c/></r>"#).unwrap();
+        let root = doc.document_element().unwrap();
+        let c = doc.first_child(root).unwrap();
+        let subset = NodeSet::tree_without_comments(c, &doc);
+        let fast = String::from_utf8(canonicalize(&doc, false, Some(&subset)).unwrap()).unwrap();
+        assert_eq!(fast, r#"<c xml:id="R"></c>"#);
+
+        // Verify parity with the generic C14nContext path.
+        let mut slow_buf = Vec::new();
+        let mut ctx = C14nContext {
+            doc: &doc,
+            with_comments: false,
+            node_set: Some(&subset),
+            c14n11_mode: false,
+        };
+        let mut inscope = BTreeMap::new();
+        ctx.process_node(doc.root(), &mut slow_buf, &mut inscope, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(fast, String::from_utf8(slow_buf).unwrap());
+
+        // Nearest ancestor wins, and element's own xml:id overrides ancestors.
+        let doc2 = uppsala::parse(r#"<r xml:id="R"><p xml:id="P"><c/></p></r>"#).unwrap();
+        let p = doc2.first_child(doc2.document_element().unwrap()).unwrap();
+        let c2 = doc2.first_child(p).unwrap();
+        let subset2 = NodeSet::tree_without_comments(c2, &doc2);
+        assert_eq!(
+            String::from_utf8(canonicalize(&doc2, false, Some(&subset2)).unwrap()).unwrap(),
+            r#"<c xml:id="P"></c>"#
+        );
+
+        let doc3 = uppsala::parse(r#"<r xml:id="R"><c xml:id="C"/></r>"#).unwrap();
+        let c3 = doc3.first_child(doc3.document_element().unwrap()).unwrap();
+        let subset3 = NodeSet::tree_without_comments(c3, &doc3);
+        assert_eq!(
+            String::from_utf8(canonicalize(&doc3, false, Some(&subset3)).unwrap()).unwrap(),
+            r#"<c xml:id="C"></c>"#
+        );
+    }
+
+    #[test]
+    fn inclusive_many_distinct_sibling_prefixes_beyond_64_slots() {
+        // Adversarial-scale smoke test: 1,500 sibling elements each declaring a
+        // unique prefix (exercising hash index promotion and sparse high-slot
+        // pending tracking beyond 64 slots).
+        let n = 1500;
+        let mut xml = String::with_capacity(n * 36 + 16);
+        xml.push_str("<r>");
+        for i in 0..n {
+            use std::fmt::Write;
+            let _ = write!(xml, r#"<p{i}:e xmlns:p{i}="urn:ns:{i}"/>"#);
+        }
+        xml.push_str("</r>");
+
+        let doc = uppsala::parse(&xml).unwrap();
+        let fast = String::from_utf8(canonicalize(&doc, false, None).unwrap()).unwrap();
+
+        let mut expected = String::with_capacity(n * 44 + 16);
+        expected.push_str("<r>");
+        for i in 0..n {
+            use std::fmt::Write;
+            let _ = write!(expected, r#"<p{i}:e xmlns:p{i}="urn:ns:{i}"></p{i}:e>"#);
+        }
+        expected.push_str("</r>");
+        assert_eq!(fast, expected);
     }
 }

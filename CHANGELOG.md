@@ -1,5 +1,83 @@
 # Changelog
 
+## 0.12.3 [2026-12-04]
+
+### Performance
+
+- Add single-pass, zero-DOM streaming XML Canonicalization in
+  `bergshamra-c14n::stream` (with AVX2/SSE2 text/attribute scanning via
+  `uppsala`, integer URI IDs, 64-byte prefix cache, pre-rendered `xmlns`
+  declarations, fast closing-tag matching, and 4-core speculative parallel
+  canonicalization with exact depth-1 boundary proofs for whole-document
+  `canonicalize`).
+- Add `BufferedDigestSink` and 2-thread `PipelinedDigestSink` in
+  `bergshamra-dsig` using concrete unboxed `DigestContext` to overlap C14N
+  production with hardware-accelerated SHA-NI/AVX2 hashing.
+- Wire `bergshamra_dsig::verify::verify` and `sign_enveloped_xml` to the
+  single-pass streaming C14N + pipelined digest path, parsing only the small
+  `<ds:Signature>` fragment while preserving full well-formedness and
+  duplicate-ID enforcement.
+- Add fragment-based enveloped signing/verification helpers
+  (`build_enveloped_signature_from_digest`, `plan_enveloped_signature_fragment`,
+  `verify_enveloped_signature_with_digest`) for streaming live-DOM bindings.
+- Optimize `bergshamra-c14n` DOM fast paths (`PrefixTable`, L1 escape LUTs),
+  `bergshamra-xml` zero-materialization `NodeSet` / `XmlDocument::build_id_map`,
+  and `sign_owned` document reuse.
+
+### Security
+
+- ID attributes are matched by local name whatever their prefix, on the DOM
+  and streaming paths alike, so `wsu:Id`, `saml:ID` and similar count as ID
+  attributes without registration, as they did through 0.12.2. A document with
+  `Id="a"` on one element and `wsu:Id="a"` on another is rejected as
+  `duplicate ID`, and `URI="#b"` resolves to an element whose only ID
+  attribute is `wsu:Id="b"`. See
+  `docs/adr/0014-id-attributes-match-by-local-name.md`.
+- The streaming canonicalizer's repeated-`xmlns` check is linear in the number
+  of declarations on a start tag. A 1.15 MB document with 64,000 declarations
+  on one element previously cost about 10 s of CPU in `verify()` before the
+  signature was checked; it now costs about 50 ms. Documents that take the DOM
+  path are still subject to quadratic attribute handling in the parser. See
+  `docs/adr/0015-linear-namespace-declaration-check-in-streaming-c14n.md`.
+- The streaming canonicalizer's per-element ID de-duplication is hash-based
+  once an element carries more than a handful of ID attributes. An element
+  with many distinct namespaced ID attributes (`p1:Id`, `p2:Id`, ...)
+  previously cost quadratic comparisons in `verify()` before the signature was
+  checked. A value repeated on one element is still accepted.
+
+### Changed
+
+- Update Uppsala to 0.12.2, Kryptering to 0.8.1, and `tsp-ltv` to 0.7.1.
+- `add_id_attr` (`DsigContext` and `XmlDocument`) uses only the local part of
+  a qualified name: `"wsu:Id"` and `"Id"` are equivalent, and the prefix a
+  document binds to the namespace does not matter.
+- One ID value repeated on a single element (`Id="a" wsu:Id="a"`) is accepted;
+  the same value on two elements remains an error.
+- `XmlDocument::build_id_map` indexes `xml:id`.
+- Add `bergshamra_xml::document::IdAttrMatcher` and
+  `build_id_map_with_matcher`, the single implementation of the ID attribute
+  rule.
+
+### Fixed
+
+- `sign_enveloped_xml` and `build_enveloped_signature_from_digest` fill empty
+  `<ds:KeyValue/>`, `<dsig11:DEREncodedKeyValue/>` and `EncryptedKey`
+  placeholders in a caller-supplied `KeyInfo`. Previously only the DOM
+  fallback did, so whether the output carried the public key depended on
+  whether the payload was eligible for streaming.
+- The streaming path of `sign_enveloped_xml` and
+  `build_enveloped_signature_from_digest` also fill an `X509Data` that holds
+  child templates (`<ds:X509Certificate/>`, `<ds:X509SubjectName/>`,
+  `<ds:X509IssuerSerial/>`, `<ds:X509SKI/>`), as the DOM fallback does.
+  Previously only a childless `<ds:X509Data/>` was filled there, so the output
+  lacked the signing certificate.
+- The DOM fallback of `sign_enveloped_xml` fills KeyInfo placeholders only
+  inside the `Signature` it inserts. An empty `<ds:KeyValue/>`,
+  `<ds:X509Data/>`, `<dsig11:DEREncodedKeyValue/>` or `EncryptedKey` that is
+  part of the payload was previously filled after the payload had been
+  digested, which invalidated the returned signature. `sign` and `sign_owned`
+  on a caller-supplied template are unchanged.
+
 ## 0.12.2 [2026-12-03]
 
 ### Security

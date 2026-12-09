@@ -4,11 +4,7 @@
 
 use crate::key::{InternalKeyData as KeyData, Key, KeyUsage};
 use bergshamra_core::Error;
-// RSA 0.10 and the EC 0.14 curves implement pkcs8 0.11 / spki 0.8
-// decoding traits. DSA still implements pkcs8 0.10 / spki 0.7, imported
-// where used. Keep the 0.11 traits in scope
-// anonymously so each call resolves to the version its type implements.
-use p256::pkcs8::{DecodePrivateKey as _, DecodePublicKey as _};
+use pkcs8::{DecodePrivateKey as _, DecodePublicKey as _};
 
 /// Load an RSA private key from PEM data.
 pub fn load_rsa_private_pem(pem_data: &[u8]) -> Result<Key, Error> {
@@ -205,20 +201,15 @@ fn load_private_key_pkcs8_der(der: &[u8]) -> Result<Key, Error> {
     }
 
     // Try DSA
-    {
-        use pkcs8::der::Decode;
-        if let Ok(pki) = pkcs8::PrivateKeyInfo::from_der(der) {
-            if let Ok(sk) = dsa::SigningKey::try_from(pki) {
-                let vk = sk.verifying_key().clone();
-                return Ok(Key::new(
-                    KeyData::Dsa {
-                        private: Some(sk),
-                        public: vk,
-                    },
-                    KeyUsage::Any,
-                ));
-            }
-        }
+    if let Ok(sk) = dsa::SigningKey::from_pkcs8_der(der) {
+        let vk = sk.verifying_key().clone();
+        return Ok(Key::new(
+            KeyData::Dsa {
+                private: Some(sk),
+                public: vk,
+            },
+            KeyUsage::Any,
+        ));
     }
 
     // Try DH (X9.42 DH, OID 1.2.840.10046.2.1)
@@ -260,12 +251,12 @@ pub fn load_pkcs12(data: &[u8], password: &str) -> Result<Key, Error> {
 /// Decrypts once and parses the plaintext PKCS#8
 /// (RSA, EC P-256/P-384/P-521, DSA and other key types).
 fn load_encrypted_pem(pem_data: &[u8], password: &str) -> Result<Key, Error> {
-    // Decrypt with pkcs8 0.10 to retain legacy PBES2 support, then parse
-    // plaintext DER with each algorithm's own PKCS#8 traits.
+    // Decrypt with pkcs8 0.11 (including PBES2 legacy 3DES/SHA-1 support),
+    // then parse plaintext DER with each algorithm's own PKCS#8 traits.
     {
         if let Ok((_label, der_bytes)) = pem_rfc7468::decode_vec(pem_data) {
             use pkcs8::der::Decode;
-            if let Ok(enc_pki) = pkcs8::EncryptedPrivateKeyInfo::from_der(&der_bytes) {
+            if let Ok(enc_pki) = pkcs8::EncryptedPrivateKeyInfoRef::from_der(&der_bytes) {
                 if let Ok(der_doc) = enc_pki.decrypt(password) {
                     if let Ok(key) = load_private_key_pkcs8_der(der_doc.as_bytes()) {
                         return Ok(key);
@@ -500,21 +491,16 @@ pub fn load_x509_cert_der(data: &[u8]) -> Result<Key, Error> {
     }
 
     // Try DSA
-    {
-        use pkcs8::der::Decode;
-        if let Ok(spki_ref) = spki::SubjectPublicKeyInfoRef::from_der(&spki_der) {
-            if let Ok(vk) = dsa::VerifyingKey::try_from(spki_ref) {
-                let mut key = Key::new(
-                    KeyData::Dsa {
-                        private: None,
-                        public: vk,
-                    },
-                    KeyUsage::Verify,
-                );
-                key.x509_chain = vec![data.to_vec()];
-                return Ok(key);
-            }
-        }
+    if let Ok(vk) = dsa::VerifyingKey::from_public_key_der(&spki_der) {
+        let mut key = Key::new(
+            KeyData::Dsa {
+                private: None,
+                public: vk,
+            },
+            KeyUsage::Verify,
+        );
+        key.x509_chain = vec![data.to_vec()];
+        return Ok(key);
     }
 
     // Try post-quantum (ML-DSA, SLH-DSA)
@@ -588,19 +574,14 @@ pub fn load_spki_der(spki_der: &[u8]) -> Result<Key, Error> {
     }
 
     // Try DSA
-    {
-        use pkcs8::der::Decode;
-        if let Ok(spki_ref) = spki::SubjectPublicKeyInfoRef::from_der(spki_der) {
-            if let Ok(vk) = dsa::VerifyingKey::try_from(spki_ref) {
-                return Ok(Key::new(
-                    KeyData::Dsa {
-                        private: None,
-                        public: vk,
-                    },
-                    KeyUsage::Verify,
-                ));
-            }
-        }
+    if let Ok(vk) = dsa::VerifyingKey::from_public_key_der(spki_der) {
+        return Ok(Key::new(
+            KeyData::Dsa {
+                private: None,
+                public: vk,
+            },
+            KeyUsage::Verify,
+        ));
     }
 
     // Try DH (X9.42 DH, OID 1.2.840.10046.2.1)
@@ -917,8 +898,8 @@ fn parse_asn1_integer(data: &[u8]) -> Result<(Vec<u8>, &[u8]), Error> {
 pub fn try_load_pq_private_key(der: &[u8]) -> Option<Key> {
     use bergshamra_crypto::sign::PqAlgorithm;
     use ml_dsa::signature::Keypair;
-    use pkcs8_pq::spki::EncodePublicKey;
-    use pkcs8_pq::DecodePrivateKey;
+    use pkcs8::spki::EncodePublicKey;
+    use pkcs8::DecodePrivateKey;
 
     // First try the standard from_pkcs8_der (works if key is in RustCrypto format)
     macro_rules! try_standard {
@@ -966,8 +947,8 @@ pub fn try_load_pq_private_key(der: &[u8]) -> Option<Key> {
 
     // Standard parsing failed. Try OpenSSL format where the private key content
     // is wrapped in SEQUENCE { OCTET STRING(seed/key), [OCTET STRING(expanded)] }.
-    use pkcs8_pq::der::Decode;
-    let pki = pkcs8_pq::PrivateKeyInfoRef::from_der(der).ok()?;
+    use pkcs8::der::Decode;
+    let pki = pkcs8::PrivateKeyInfoRef::from_der(der).ok()?;
     let oid = pki.algorithm.oid;
     let pk_bytes = pki.private_key.as_bytes();
 
@@ -1120,7 +1101,7 @@ fn parse_asn1_length(data: &[u8]) -> Option<(usize, &[u8])> {
 #[cfg(all(feature = "post-quantum", feature = "rustcrypto"))]
 pub fn try_load_pq_public_key(spki_der: &[u8]) -> Option<Key> {
     use bergshamra_crypto::sign::PqAlgorithm;
-    use pkcs8_pq::spki::DecodePublicKey;
+    use pkcs8::spki::DecodePublicKey;
 
     macro_rules! try_ml_dsa {
         ($paramset:ty, $algo:expr) => {
@@ -1240,7 +1221,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// Encrypted EC PKCS#8 is decrypted with pkcs8 0.10 and the plaintext is
+    /// Encrypted EC PKCS#8 is decrypted with pkcs8 0.11 and the plaintext is
     /// decoded by the 0.14 curve crates; the result must match the same key
     /// loaded from its unencrypted PEM.
     #[test]

@@ -1,164 +1,127 @@
 # Dependency ecosystem status
 
-Last reviewed: 2026-11-09. The workspace continues to require Rust 1.88.
+Last reviewed: 2026-12-08. The workspace continues to require Rust 1.88.
 
 ## Updates applied
 
-| Direct dependency | Previous locked version | Updated version |
-| --- | --- | --- |
-| uppsala | 0.12.0 | 0.12.1 |
-| ml-dsa | 0.1.1 | 0.1.2 |
-| tsp-ltv | 0.6.0 | 0.6.1 |
-| base64 | 0.22.1 | 0.23.1 |
-| yasna | 0.5.2 | 0.6.0 |
-| num-bigint-dig | 0.8.6 | 0.9.1 |
-| criterion | 0.5.1 | 0.8.2 |
-| pem-rfc7468 | 0.7.0 | 1.0.0 |
+| Direct dependency | Previous version | Updated version | Notes |
+| --- | --- | --- | --- |
+| `uppsala` | `0.12.1` | `0.12.2` | Published crates.io release |
+| `kryptering` | `0.7.1` | `0.8.1` | Published crates.io release (removed local `path` override) |
+| `tsp-ltv` | `0.7.0` | `0.7.1` | Published crates.io release (removed local `path` override) |
+| `dsa` | `0.6.3` | `0.7.0` | Enabled `hazmat` feature to match `kryptering 0.8.1`; uses `pkcs8 0.11` and `crypto-bigint` trimmed encoding |
+| `pkcs8` | `0.10.2` | `0.11.0` | Unified PKCS#8 across RSA, EC, DSA, Ed25519, PQ, and encrypted PEM (`pkcs5 0.8`); removed `pkcs8-pq` alias |
+| `slh-dsa` | `0.2.0-rc.5` | `0.2.0` | Stable release |
+| `const-oid-pq` | `0.10.2` | `0.10.3` | Latest `const-oid` 0.10 patch |
+| `rand` | `0.8.8` | `0.10.4` | Dev-dependency only |
 
-The new major versions above do not exchange crypto traits with the retained
-RSA/DSA stack. Bergshamra uses num-bigint-dig for its own finite-field DH
-validation and derivation, exchanging byte arrays with the crypto provider.
-DSA still brings num-bigint-dig 0.8 transitively; 0.9 adds its own rand 0.9
-dependency. Upstream dependencies still use base64 0.22. These duplicates are
-expected. Criterion's deprecated `black_box` re-export was replaced with
-`std::hint::black_box` in all three benchmarks.
-Criterion 0.8 also brings `alloca`, whose build script requires a C compiler
-for tests and benchmarks. It is a development dependency; the default runtime
-dependency graph remains Rust-only.
+Also removed unused `signature` (`2.2.0`) from `bergshamra-keys` and unused
+historical primitive declarations (`sha1`, `sha2`, `sha3`, `md-5`, `ripemd`,
+`hmac`, `digest`, `aes`, `cbc`, `aes-gcm`, `des`, `aes-kw`, `hkdf`, `pbkdf2`,
+`pkcs5`, `signature`) from root `[workspace.dependencies]` — `kryptering` owns
+those primitive crates.
 
-`cargo update` also rolled forward these existing lockfile entries:
+`cargo update` also rolled forward these lockfile entries:
 
 ```text
-aws-lc-fips-sys     0.14.3 -> 0.14.4
-aws-lc-rs          1.18.2 -> 1.19.0
-aws-lc-sys         0.46.0 -> 0.47.0
-cc                  1.8.0 -> 1.11.1
-crypto-bigint      0.7.10 -> 0.7.11
-ctutils             0.4.6 -> 0.4.8
-der                 0.8.2 -> 0.8.3
-elliptic-curve      0.14.1 -> 0.14.3
-find-msvc-tools    0.1.14 -> 0.1.15
-inout               0.2.5 -> 0.2.6
-itoa               1.0.18 -> 1.0.19
-js-sys             0.3.106 -> 0.3.107
-libc               0.2.190 -> 0.2.191
-log                0.4.34 -> 0.4.35
-ml-kem              0.3.2 -> 0.3.4
-module-lattice      0.2.3 -> 0.2.4
-pkcs1           0.8.0-rc.5 -> 0.8.0
-smallvec           1.16.3 -> 1.16.5
-syn                 3.0.9 -> 3.0.10
-wasm-bindgen       0.2.129 -> 0.2.130
-web-sys            0.3.106 -> 0.3.107
+block-buffer     0.12.1 -> 0.12.2
+cc               1.12.0 -> 1.13.0
+crypto-bigint    0.7.11 -> 0.7.12
+ctutils          0.4.8  -> 0.4.9
+find-msvc-tools  0.1.16 -> 0.1.17
+getrandom        0.4.3  -> 0.4.4
+memchr           2.8.3  -> 2.8.4
+pkcs5            0.7.1  -> 0.8.1
+r-efi            6.0.0  -> 7.2.0
+rustc-hash       2.1.3  -> 2.1.4
+rustls           0.23.47 -> 0.23.48
+salsa20          0.10.2 -> 0.11.0
+scrypt           0.11.0 -> 0.12.0
+serde_json       1.0.154 -> 1.0.157
 ```
 
-The wasm-bindgen macro, macro-support, and shared crates moved to 0.2.130 too.
-ML-DSA 0.1.2 now also brings sha3 0.12; Kryptering retains sha3 0.11 internally.
+## Completion of the RustCrypto trait-wave migration
 
-## RSA 0.10 migration
+With `kryptering 0.8.1` adopting `dsa 0.7` and `pkcs8 0.11` supporting `pkcs5
+0.8` (`encryption`, `3des`, `sha1-insecure`), `bergshamra-keys` no longer needs
+to straddle `pkcs8 0.10` / `dsa 0.6` / `signature 2` / `rand 0.8`. Upgrading
+`dsa`, `pkcs8`, and `rand` together removed 25 legacy RustCrypto crates from
+`Cargo.lock`:
 
-Kryptering 0.7.1 replaces its exact RSA prerelease pin with `rsa = "0.10"`.
-The workspace now requires Kryptering >= 0.7.1, RSA 0.10 and PKCS#1 0.8.
-`cargo update` moved Kryptering 0.7.0 -> 0.7.1 and RSA 0.10.0-rc.19 -> 0.10.0;
-the direct upgrade also removed RSA 0.9.10 and PKCS#1 0.7.5 from Cargo.lock.
-There is now one RSA implementation in the lockfile.
+`aes 0.8.4`, `block-buffer 0.10.4`, `block-padding 0.3.3`, `cbc 0.1.2`,
+`cipher 0.4.4`, `cpufeatures 0.2.17`, `crypto-common 0.1.7`, `des 0.8.1`,
+`digest 0.10.7`, `dsa 0.6.3`, `generic-array 0.14.7`, `hmac 0.12.1`,
+`inout 0.1.4`, `lazy_static 1.5.1`, `num-bigint-dig 0.8.6`, `pbkdf2 0.12.2`,
+`pkcs8 0.10.2`, `rand_chacha 0.3.1`, `rand_core 0.6.4`, `rfc6979 0.4.0`,
+`sha1 0.10.7`, `sha2 0.10.9`, `signature 2.2.0`, `spin 0.9.9`,
+`version_check 0.9.5`.
 
-RSA imports and exports use PKCS#8 0.11 / SPKI 0.8 traits alongside the EC
-curves. Encrypted PEM is decrypted once using the existing PKCS#8 0.10
-legacy PBES2 support, then parsed using each algorithm's decoding traits.
-RSA public components now use crypto-bigint's trimmed big-endian encoding to
-preserve XML CryptoBinary's minimal unsigned encoding (including `AQAB` for
-exponent 65537). A regression test covers this representation change.
-RSA 0.10 also enforces a minimum 1024-bit RSA key on import, so the old
-512-bit XMLSEC intermediate is rejected. Positive trust-chain unit tests now
-use the existing RSA-2048/SHA-256 rollover fixtures with both providers; a
-separate test checks rejection of the old chain.
+DSA `<DSAKeyValue>` serialization in `bergshamra-keys` now uses `crypto-bigint`'s
+`to_be_bytes_trimmed_vartime()` to preserve XML CryptoBinary minimal unsigned
+encoding, matching RSA 0.10. In the AWS-LC provider adapter
+(`bergshamra-keys/src/alternate/loader.rs`), `pkcs8 0.11` stays limited to
+`std` + `pem` (no `encryption` / `pkcs5`), keeping the AWS-LC dependency tree
+free of RustCrypto primitives.
 
-RSA test/benchmark key generation now uses `getrandom::SysRng`, matching
-RSA 0.10's rand_core 0.10 traits.
+## Audit status
 
-### Audit status
+Updating `serde_json` (`1.0.154 -> 1.0.157`) resolved three advisories:
 
-Both advisory exceptions were removed from `.cargo/audit.toml`:
+- [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html)
+- [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html)
+- [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html)
 
-- [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html):
-  patched by RSA >= 0.10.0. No affected RSA version remains.
-- [RUSTSEC-2026-0097](https://rustsec.org/advisories/RUSTSEC-2026-0097.html):
-  fixed in rand >= 0.8.6 on the 0.8 line and >= 0.9.3 on the 0.9 line.
-  The lockfile already contains patched rand 0.8.8 and 0.9.5; migrating all
-  rand consumers to 0.10 is not necessary to resolve this advisory.
+`cargo audit --deny warnings --json` passes with zero vulnerabilities, zero
+warnings, empty ignore list, and 271 resolved packages against RustSec
+advisory-db commit `35cac1c5054654c38bccc4e77818412dd03f1f3d` (2026-12-08;
+1,629 advisories).
 
-`cargo audit --deny warnings` passes without ignored advisories against
-RustSec database commit `899077d9d471b9fd3dbf4b2faea8ef26e83692e8`
-(2026-11-09; 1,429 advisories). This describes the resolved lockfile;
-downstream applications should update and audit their own lockfiles too.
+## Retained / ecosystem-blocked versions
 
-## Retained crypto versions
+`cargo outdated --workspace --depth 1` reports all direct dependencies up to
+date (except the `const-oid-pq` rename alias, verified at latest `0.10.3` on
+crates.io). The remaining older versions in the workspace are constrained by
+upstream coupling or MSRV:
 
-`cargo outdated --depth 1` still only reports PKCS#8 0.10.2 versus 0.11.0 and
-misreports the `pkcs8-pq` alias. Registry manifests provide the coupling map:
+| Crate | Locked | Latest | Blocker / reason retained |
+| --- | --- | --- | --- |
+| `x509-cert` | `0.2.5` | `0.3.1` | Blocked by `tsp-ltv 0.7.1`, which pins `x509-cert = "0.2"` and exchanges `Certificate` / `CertificateList` types directly with `bergshamra-keys` |
+| `der` | `0.7.10` | `0.8.3` | Blocked by `tsp-ltv 0.7.1` (`der = "0.7"`) and `x509-cert 0.2` |
+| `spki` | `0.7.3` | `0.8.1` | Blocked by `tsp-ltv 0.7.1` (`spki = "0.7"`) and `x509-cert 0.2` |
+| `aes` (transitive) | `0.9.2` | `0.9.4` | `aes 0.9.4` requires Rust 1.89; held at `0.9.2` by `resolver = "3"` to preserve workspace Rust 1.88 MSRV |
 
-| Consumer | Verified requirements | Reason retained |
-| --- | --- | --- |
-| rsa 0.10.0 | digest 0.11, rand_core 0.10, signature 3, pkcs1 0.8, pkcs8 0.11, spki 0.8 | Upgraded with its import/export and RNG call sites |
-| kryptering 0.7.1 | rsa 0.10, digest 0.11, signature 3 | Accepts stable RSA |
-| dsa 0.6.3 | digest 0.10, signature 2, pkcs8 0.10, num-bigint-dig 0.8 | Separate byte-serialized import stack; no shared RSA crypto traits |
-| ed25519-dalek 2.2.0 | rand_core 0.6, signature 2, sha2 0.10 | Separate byte-serialized import stack |
-| x25519-dalek 2.0.1 | rand_core 0.6 | Existing test RNGs remain compatible with rand 0.8 |
-| tsp-ltv 0.6.1 | der 0.7, spki 0.7, x509-cert 0.2 | Exchanges certificate types directly with Bergshamra |
-| pkcs8 0.10.2 | der 0.7, spki 0.7 | Legacy PBES2 decrypt support and DSA decoding |
-| aes 0.9.2 (transitive) | Latest 0.9.4 requires Rust 1.89 | Preserve workspace Rust 1.88 MSRV |
+Expected transitive duplicates remaining in `Cargo.lock`:
 
-The RSA trait migration is complete at all RSA call sites. Other algorithms
-exchange byte arrays/DER with Kryptering and do not need to move together with
-RSA. In particular, keeping DSA and Ed25519 on their existing stack avoids
-unrelated source changes without retaining affected RSA or rand versions.
-A future DSA/Ed25519 migration must move their signature, digest and RNG
-consumers together. A tsp-ltv release adopting x509-cert 0.3 / der 0.8 /
-spki 0.8 is still required before migrating shared certificate types.
+- `base64 0.22.1` (`tsp-ltv 0.7.1`) alongside `base64 0.23.1`
+- `const-oid 0.9.6`, `der 0.7.10`, `pem-rfc7468 0.7.0`, `spki 0.7.3` (`tsp-ltv 0.7.1` / `x509-cert 0.2.5` / `cms 0.2.3`) alongside `const-oid 0.10.3`, `der 0.8.3`, `pem-rfc7468 1.0.0`, `spki 0.8.1`
+- `rand 0.9.5` / `rand_core 0.9.5` (`num-bigint-dig 0.9.1`) alongside `rand 0.10.4` / `rand_core 0.10.1`
+- `sha3 0.11.0` (`kryptering 0.8.1`) alongside `sha3 0.12.0` (`ml-kem 0.3.4`)
+- `syn 2.0.119` alongside `syn 3.0.10` (proc-macro crates)
 
-The optional `pkcs8-pq` alias resolves to PKCS#8 0.11 and also supplies the PQ
-import stack. Direct pem-rfc7468 1.0 exchanges only labels and byte vectors;
-the older DER stack still brings pem-rfc7468 0.7 internally.
-Unused historical primitive declarations in the root manifest do not determine
-resolved primitive versions; Kryptering owns those dependencies.
+### Unblock condition for X.509 / DER / SPKI
 
-## Verification of the RSA migration
+When `tsp-ltv` ships a release migrating to `x509-cert 0.3` / `der 0.8` /
+`spki 0.8` / `cms 0.3`, bump `tsp-ltv`, `x509-cert`, `der`, and `spki` together
+in one coordinated commit.
 
-Provider checks use separate feature sets: the workspace deliberately rejects
-`--all-features`. Completed checks:
+## Verification
 
-- `cargo test --locked --workspace --lib`: 218 passed.
-- AWS-LC equivalent (`--no-default-features --features
-  aws-lc,legacy-algorithms,pkcs11`): 188 passed.
-- `cargo test --locked -p bergshamra-dsig --test trusted_key_set`: 17 passed
-  with each provider.
-- `cargo clippy --locked --workspace --all-targets -- -D warnings` passed
-  for both the default and AWS-LC feature sets.
-- `cargo +1.88.0 check --locked --workspace` passed.
-- `cargo fmt --all -- --check` and `git diff --check` passed.
-- `cargo audit --deny warnings --json`: zero vulnerabilities, zero warnings,
-  empty ignore list, 303 resolved packages.
+Provider checks use separate feature sets (the workspace deliberately rejects
+`--all-features`). Completed checks on 2026-12-08:
 
-- `cargo build --locked --release` passed.
-- XMLSEC encryption: 700 passed, zero failures, one existing DH fixture skip.
-
-The initial XMLSEC DSig run reported 83 failures caused by the newly rejected
-512-bit certificates (82 import failures and one RSA-MD5 fixture whose signer
-is 512 bits). The runner now executes those verification commands and records
-only the known rejections, with the exact legacy CA parameters, as skips.
-Signature creation and negative verification phases remain active. The
-RSA-MD5 existing-signature exception is restricted to that single fixture.
-The completed DSig run reports 364 passed, zero failures, 86 skipped (83 RSA
-and three existing GOST cases). README, justfile and the CI gate use these totals.
-Positive chain-validation unit tests and rollover integration tests continue
-to run against supported RSA-2048 fixtures with each provider.
-
-FIPS and hardware-backed PKCS#11 execution were not exercised.
+- `cargo outdated --workspace --depth 1`: all dependencies up to date.
+- `cargo audit --deny warnings --json`: 0 vulnerabilities, 0 warnings, 271 resolved packages.
+- `cargo test --locked --workspace --lib`: 240 passed, 0 failed.
+- `cargo test --locked --workspace --lib --no-default-features --features aws-lc,legacy-algorithms,pkcs11`: 207 passed, 0 failed.
+- `cargo test --locked -p bergshamra-dsig --test trusted_key_set`: 17 passed (default) and 17 passed (AWS-LC).
+- `cargo clippy --locked -p bergshamra-keys -p bergshamra-crypto -p bergshamra-pkcs12 --all-targets -- -D warnings`: clean for both default and AWS-LC feature sets.
+- `cargo tree -e normal --no-default-features --features aws-lc,legacy-algorithms,pkcs11 -p bergshamra`: verified zero RustCrypto primitive crates in the AWS-LC tree.
+- `cargo +1.88.0 check --locked --workspace`: passed.
+- `cargo fmt --check -p bergshamra-keys`: passed.
 
 ## Re-evaluation
 
 Run `cargo update --dry-run --verbose` for in-range and MSRV constraints, then
 `cargo outdated --workspace --depth 1`. Cross-check incompatible releases with
-the crates.io API because of the tool limitations above. Inspect the updated
-Kryptering and tsp-ltv manifests before probing further trait migrations.
+the crates.io API for renamed aliases (`const-oid-pq`) and inspect `tsp-ltv`'s
+manifest before probing the `x509-cert 0.3` / `der 0.8` / `spki 0.8` migration.
