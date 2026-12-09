@@ -18,6 +18,7 @@ pub mod exclusive;
 pub mod inclusive;
 pub mod inclusive11;
 pub mod render;
+pub mod stream;
 
 use bergshamra_core::{algorithm, Error};
 use bergshamra_xml::NodeSet;
@@ -161,6 +162,36 @@ pub fn canonicalize<S: AsRef<str>>(
     node_set: Option<&NodeSet>,
     inclusive_prefixes: &[S],
 ) -> Result<Vec<u8>, Error> {
+    if node_set.is_none()
+        && matches!(
+            mode,
+            C14nMode::Exclusive
+                | C14nMode::ExclusiveWithComments
+                | C14nMode::Inclusive
+                | C14nMode::InclusiveWithComments
+        )
+    {
+        let incl: Vec<&str> = inclusive_prefixes.iter().map(AsRef::as_ref).collect();
+        let cap = if mode.is_exclusive() {
+            xml.len().saturating_add(xml.len() / 8)
+        } else {
+            xml.len().saturating_add(xml.len() / 32)
+        };
+        let mut output = Vec::with_capacity(cap);
+        let opts = stream::StreamOptions {
+            mode,
+            inclusive_prefixes: &incl,
+            emit_comments: mode.with_comments(),
+            include_top_level_misc: true,
+            skip_range: None,
+            id_attrs: &[],
+            initial_ids: &[],
+            expected_root_id: None,
+        };
+        if stream::try_stream_canonicalize(xml, &opts, &mut output)?.is_some() {
+            return Ok(output);
+        }
+    }
     let doc = uppsala::parse(xml).map_err(|e| Error::XmlParse(e.to_string()))?;
     canonicalize_doc(&doc, mode, node_set, inclusive_prefixes)
 }

@@ -54,6 +54,48 @@ impl XmlDocument {
         uppsala::parse(&self.text).map_err(|e| Error::XmlParse(e.to_string()))
     }
 
+    /// Build the ID → NodeId mapping for a parsed document using the default
+    /// ID attributes (`Id`, `ID`, `id`) plus `extra_id_attrs`.
+    pub fn build_id_map_with_extra(
+        doc: &Document<'_>,
+        extra_id_attrs: &[String],
+    ) -> Result<HashMap<String, NodeId>, Error> {
+        let mut map = HashMap::new();
+        let mut dup: Option<String> = None;
+        for id in doc.descendants(doc.root()) {
+            if !doc.has_attributes(id) {
+                continue;
+            }
+            doc.for_each_attribute_full(id, |_ns, prefix, local, val| {
+                if dup.is_some() {
+                    return;
+                }
+                let matched = (prefix.is_none()
+                    && (local == "Id" || local == "ID" || local == "id"))
+                    || (!extra_id_attrs.is_empty()
+                        && extra_id_attrs.iter().any(|attr_name| {
+                            match (prefix, attr_name.split_once(':')) {
+                                (Some(p), Some((ap, al))) => p == ap && local == al,
+                                (None, None) => local == attr_name.as_str(),
+                                _ => false,
+                            }
+                        }));
+                if matched && map.insert(val.to_owned(), id).is_some() {
+                    dup = Some(val.to_owned());
+                }
+            });
+            if let Some(val) = dup {
+                return Err(Error::XmlStructure(format!("duplicate ID: {val}")));
+            }
+        }
+        Ok(map)
+    }
+
+    /// Build the ID → NodeId mapping using the default ID attributes (`Id`, `ID`, `id`).
+    pub fn build_default_id_map(doc: &Document<'_>) -> Result<HashMap<String, NodeId>, Error> {
+        Self::build_id_map_with_extra(doc, &[])
+    }
+
     /// Build the ID → NodeId mapping for a parsed document.
     ///
     /// Returns an error if the same ID value appears more than once across the
@@ -62,27 +104,7 @@ impl XmlDocument {
     /// XML lookup because an attacker could make the map point at a different
     /// element than the one a signature or policy was intended to cover.
     pub fn build_id_map(&self, doc: &Document<'_>) -> Result<HashMap<String, NodeId>, Error> {
-        let default_attrs = ["Id", "ID", "id"];
-        let mut map = HashMap::new();
-        for id in doc.descendants(doc.root()) {
-            if let Some(elem) = doc.element(id) {
-                for attr_name in &default_attrs {
-                    if let Some(val) = elem.get_attribute(attr_name) {
-                        if map.insert(val.to_owned(), id).is_some() {
-                            return Err(Error::XmlStructure(format!("duplicate ID: {val}")));
-                        }
-                    }
-                }
-                for attr_name in &self.extra_id_attrs {
-                    if let Some(val) = elem.get_attribute(attr_name.as_str()) {
-                        if map.insert(val.to_owned(), id).is_some() {
-                            return Err(Error::XmlStructure(format!("duplicate ID: {val}")));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(map)
+        Self::build_id_map_with_extra(doc, &self.extra_id_attrs)
     }
 
     /// Find an element by its registered ID value in a parsed document.

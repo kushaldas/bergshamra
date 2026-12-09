@@ -59,6 +59,45 @@ fn hash_to_uri(algo: HashAlgorithm) -> &'static str {
     }
 }
 
+/// Concrete, unboxed streaming digest context backed directly by `kryptering`.
+///
+/// Avoids heap allocation and double dynamic dispatch on hot C14N-to-digest
+/// paths while producing identical digests to [`from_uri`].
+pub struct DigestContext {
+    uri: &'static str,
+    inner: kryptering::digest::DigestContext,
+}
+
+impl DigestContext {
+    /// Create a concrete digest context from an XML algorithm URI.
+    pub fn from_uri(uri: &str) -> Result<Self, Error> {
+        let algo = uri_to_hash(uri)?;
+        let inner =
+            kryptering::digest::DigestContext::new(algo).map_err(crate::map_kryptering_err)?;
+        Ok(Self {
+            uri: hash_to_uri(algo),
+            inner,
+        })
+    }
+
+    /// Feed data into the hash.
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    /// Finalize and return the digest bytes.
+    pub fn finalize(self) -> Result<Vec<u8>, Error> {
+        self.inner.finalize().map_err(crate::map_kryptering_err)
+    }
+
+    /// Algorithm URI.
+    #[inline]
+    pub fn uri(&self) -> &'static str {
+        self.uri
+    }
+}
+
 /// Create a digest algorithm from its URI.
 pub fn from_uri(uri: &str) -> Result<Box<dyn DigestAlgorithm>, Error> {
     let algo = uri_to_hash(uri)?;

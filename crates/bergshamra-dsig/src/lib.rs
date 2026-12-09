@@ -150,6 +150,7 @@
 //! ```
 
 pub mod context;
+mod digest_sink;
 pub mod sign;
 pub mod verify;
 

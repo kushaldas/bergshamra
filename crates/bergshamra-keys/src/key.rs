@@ -228,8 +228,7 @@ impl KeyMaterial {
 
     /// Encode the public key as SPKI DER bytes. Returns `None` for symmetric keys.
     pub fn to_spki_der(&self) -> Option<Vec<u8>> {
-        // RSA and EC keys implement spki 0.8, re-exported by p256.
-        use p256::pkcs8::EncodePublicKey as _;
+        use pkcs8::EncodePublicKey as _;
         match self {
             Self::Rsa { public, .. } => public.to_public_key_der().ok().map(|d| d.to_vec()),
             Self::EcP256 { public, .. } => {
@@ -246,10 +245,7 @@ impl KeyMaterial {
                 pk.to_public_key_der().ok().map(|d| d.to_vec())
             }
             Self::PostQuantum { public_der, .. } => Some(public_der.clone()),
-            Self::Ed25519 { public, .. } => {
-                use ed25519_dalek::pkcs8::spki::EncodePublicKey;
-                public.to_public_key_der().ok().map(|d| d.to_vec())
-            }
+            Self::Ed25519 { public, .. } => public.to_public_key_der().ok().map(|d| d.to_vec()),
             Self::Opaque(key) => key.public_component().ok(),
             _ => None,
         }
@@ -315,10 +311,10 @@ impl KeyMaterial {
             }
             Self::Dsa { public, .. } => {
                 let components = public.components();
-                let p_b64 = engine.encode(components.p().to_bytes_be());
-                let q_b64 = engine.encode(components.q().to_bytes_be());
-                let g_b64 = engine.encode(components.g().to_bytes_be());
-                let y_b64 = engine.encode(public.y().to_bytes_be());
+                let p_b64 = engine.encode(components.p().to_be_bytes_trimmed_vartime());
+                let q_b64 = engine.encode(components.q().to_be_bytes_trimmed_vartime());
+                let g_b64 = engine.encode(components.g().to_be_bytes_trimmed_vartime());
+                let y_b64 = engine.encode(public.y().to_be_bytes_trimmed_vartime());
                 let mut w = XmlWriter::new();
                 let tag = pname(ns::node::DSA_KEY_VALUE);
                 let p_tag = pname(ns::node::DSA_P);
@@ -689,10 +685,7 @@ impl Key {
         if let Some(key) = self.data.cached_software_key() {
             return Ok(Some(key));
         }
-        // DSA keys implement the pkcs8 0.10 traits; RSA 0.10 and the EC
-        // curves implement the pkcs8 0.11 traits re-exported by p256.
-        use p256::pkcs8::{EncodePrivateKey as _, EncodePublicKey as _};
-        use pkcs8::{EncodePrivateKey, EncodePublicKey};
+        use pkcs8::{EncodePrivateKey as _, EncodePublicKey as _};
 
         let imported = match self.data.material() {
             KeyMaterial::Rsa {

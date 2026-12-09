@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.12.3 [2026-12-04]
+
+### Performance
+
+- Add single-pass, zero-DOM streaming XML Canonicalization in
+  `bergshamra-c14n::stream` (with AVX2/SSE2 text/attribute scanning via
+  `uppsala`, integer URI IDs, 64-byte prefix cache, pre-rendered `xmlns`
+  declarations, fast closing-tag matching, and 4-core speculative parallel
+  canonicalization with exact depth-1 boundary proofs for whole-document
+  `canonicalize`).
+- Add `BufferedDigestSink` and 2-thread `PipelinedDigestSink` in
+  `bergshamra-dsig` using concrete unboxed `DigestContext` to overlap C14N
+  production with hardware-accelerated SHA-NI/AVX2 hashing.
+- Wire `bergshamra_dsig::verify::verify` and `sign_enveloped_xml` to the
+  single-pass streaming C14N + pipelined digest path, parsing only the small
+  `<ds:Signature>` fragment while preserving full well-formedness and
+  duplicate-ID enforcement.
+- Add fragment-based enveloped signing/verification helpers
+  (`build_enveloped_signature_from_digest`, `plan_enveloped_signature_fragment`,
+  `verify_enveloped_signature_with_digest`) for streaming live-DOM bindings.
+- Optimize `bergshamra-c14n` DOM fast paths (`PrefixTable`, L1 escape LUTs),
+  `bergshamra-xml` zero-materialization `NodeSet` / `XmlDocument::build_id_map`,
+  and `sign_owned` document reuse.
+
+### Changed
+
+- Update Uppsala to 0.12.2, Kryptering to 0.8.1, and `tsp-ltv` to 0.7.1.
+
 ## 0.12.2 [2026-12-03]
 
 ### Security

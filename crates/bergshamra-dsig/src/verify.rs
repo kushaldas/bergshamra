@@ -162,8 +162,782 @@ fn reference_digest_policy_failure(
 /// Assertion) cannot rely on [`verify`] alone, because the object's signature
 /// may not be the first in the document.
 pub fn verify(ctx: &DsigContext, xml: &str) -> Result<VerifyResult, Error> {
+    if !ctx.debug {
+        if let Some(res) = try_verify_streaming(ctx, xml)? {
+            return Ok(res);
+        }
+    }
     let doc = uppsala::parse(xml).map_err(|e| Error::XmlParse(e.to_string()))?;
     verify_document_with_source(ctx, &doc, Some(xml))
+}
+
+/// Fast single-pass streaming verification for the common root-level enveloped
+/// signature shape (e.g. SAML metadata federations).
+///
+/// Parses only the `<ds:Signature>` fragment (~2-4 KiB), streams the rest of
+/// the document directly through C14N into a pipelined hardware-accelerated
+/// digest (verifying XML well-formedness and duplicate IDs in the same pass),
+/// and verifies `<SignedInfo>` / `<SignatureValue>` using the exact same
+/// security/trust-anchor checks as [`verify_signature_node`].
+///
+/// Returns `Ok(None)` for any shape outside this fast path so [`verify`]
+/// seamlessly falls back to full `uppsala::parse` + DOM verification.
+fn try_verify_streaming(ctx: &DsigContext, xml: &str) -> Result<Option<VerifyResult>, Error> {
+    use bergshamra_c14n::stream::{
+        inspect_enveloped_signature, try_stream_canonicalize, StreamOptions,
+    };
+
+    let mut id_attrs: Vec<&str> = vec!["Id", "ID", "id", "AssertionID"];
+    id_attrs.extend(ctx.id_attrs.iter().map(String::as_str));
+
+    let Some(sig_info) = inspect_enveloped_signature(xml, &id_attrs) else {
+        return Ok(None);
+    };
+
+    // Parse only the tiny <Signature> fragment wrapped with the root element's
+    // in-scope namespace declarations so SignedInfo C14N sees the exact same
+    // namespace environment as in the full document.
+    let mut wrapped = String::with_capacity(sig_info.sig_range.len() + 512);
+    wrapped.push_str("<_bwrap");
+    for (pfx, uri) in &sig_info.root_ns_decls {
+        wrapped.push_str(" xmlns");
+        if !pfx.is_empty() {
+            wrapped.push(':');
+            wrapped.push_str(pfx);
+        }
+        wrapped.push_str("=\"");
+        wrapped.push_str(&bergshamra_c14n::escape::escape_attr(uri));
+        wrapped.push('"');
+    }
+    wrapped.push('>');
+    wrapped.push_str(&xml[sig_info.sig_range.clone()]);
+    wrapped.push_str("</_bwrap>");
+
+    let Ok(sig_doc) = uppsala::parse(&wrapped) else {
+        return Ok(None);
+    };
+    let Some(wrap_root) = sig_doc.document_element() else {
+        return Ok(None);
+    };
+    let Some(sig_node) = find_child_element(&sig_doc, wrap_root, ns::DSIG, ns::node::SIGNATURE)
+    else {
+        return Ok(None);
+    };
+
+    // Collect any IDs declared inside <Signature> itself so duplicate-ID
+    // detection catches collisions both within <Signature> and between
+    // <Signature> and the rest of the document.
+    let Ok(sig_id_map) = build_id_map(&sig_doc, &id_attrs) else {
+        // Duplicate ID inside <Signature> itself -> let full DOM report the exact error.
+        return Ok(None);
+    };
+
+    // Check <SignedInfo> structure and confirm fast-path eligibility.
+    let Some(signed_info) = find_child_element(&sig_doc, sig_node, ns::DSIG, ns::node::SIGNED_INFO)
+    else {
+        return Ok(None);
+    };
+    let Some(c14n_method_node) = find_child_element(
+        &sig_doc,
+        signed_info,
+        ns::DSIG,
+        ns::node::CANONICALIZATION_METHOD,
+    ) else {
+        return Ok(None);
+    };
+    let Some(c14n_uri) = sig_doc
+        .element(c14n_method_node)
+        .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
+    else {
+        return Ok(None);
+    };
+    let Some(si_c14n_mode) = C14nMode::from_uri(c14n_uri) else {
+        return Ok(None);
+    };
+    // Inclusive C14N of SignedInfo inherits xml:* attributes from the document
+    // element, and C14N 1.1 may absolutize xml:base. Fall back if applicable.
+    if matches!(
+        si_c14n_mode,
+        C14nMode::Inclusive11 | C14nMode::Inclusive11WithComments
+    ) || (!si_c14n_mode.is_exclusive() && sig_info.root_has_xml_attrs)
+    {
+        return Ok(None);
+    }
+
+    // If <KeyInfo> uses RetrievalMethod or KeyInfoReference, fall back to full
+    // DOM so cross-document/same-document ID resolution has the full ID map.
+    if let Some(ki) = find_child_element(&sig_doc, sig_node, ns::DSIG, ns::node::KEY_INFO) {
+        if find_child_element(&sig_doc, ki, ns::DSIG, ns::node::RETRIEVAL_METHOD).is_some()
+            || find_child_element(&sig_doc, ki, ns::DSIG11, ns::node::KEY_INFO_REFERENCE).is_some()
+        {
+            return Ok(None);
+        }
+    }
+
+    // Require exactly one same-document enveloped+C14N reference covering root.
+    let references = find_child_elements(&sig_doc, signed_info, ns::DSIG, ns::node::REFERENCE);
+    if references.len() != 1 {
+        return Ok(None);
+    }
+    let reference = references[0];
+    let uri = sig_doc
+        .element(reference)
+        .and_then(|e| e.get_attribute(ns::attr::URI))
+        .unwrap_or("");
+    if uri.starts_with("cid:") {
+        return Ok(None);
+    }
+
+    // Check URI targets either the whole document or the root element's ID.
+    let (include_top_level_misc, uri_includes_comments, resolved_node) = if uri.is_empty() {
+        (true, false, None)
+    } else if let Some(fragment) = xpath::parse_same_document_ref(uri) {
+        if fragment == "xpointer(/)" {
+            (true, true, None)
+        } else {
+            let is_xpointer = xpath::parse_xpointer_id(fragment).is_some();
+            let frag_id = xpath::parse_xpointer_id(fragment).unwrap_or(fragment);
+            if !sig_info.root_ids.iter().any(|rid| rid == frag_id) {
+                return Ok(None);
+            }
+            (
+                false,
+                is_xpointer,
+                Some(NodeId::new(sig_info.root_node_index)),
+            )
+        }
+    } else {
+        return Ok(None);
+    };
+
+    // Inspect reference transforms: must be enveloped-signature + optional C14N 1.0/Exc-C14N.
+    let transforms_node = find_child_element(&sig_doc, reference, ns::DSIG, ns::node::TRANSFORMS);
+    let mut ref_c14n_mode = C14nMode::Inclusive;
+    let mut ref_incl_prefixes: Vec<String> = Vec::new();
+    let mut saw_enveloped = false;
+    let mut saw_c14n = false;
+    if let Some(t_parent) = transforms_node {
+        for t_node in sig_doc.children_iter(t_parent) {
+            let is_transform = sig_doc
+                .element(t_node)
+                .is_some_and(|e| &*e.name.local_name == ns::node::TRANSFORM);
+            if !is_transform {
+                continue;
+            }
+            let Some(t_uri) = sig_doc
+                .element(t_node)
+                .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
+            else {
+                return Ok(None);
+            };
+            match t_uri {
+                algorithm::ENVELOPED_SIGNATURE => {
+                    if saw_c14n || saw_enveloped {
+                        return Ok(None);
+                    }
+                    saw_enveloped = true;
+                }
+                algorithm::C14N
+                | algorithm::C14N_WITH_COMMENTS
+                | algorithm::EXC_C14N
+                | algorithm::EXC_C14N_WITH_COMMENTS => {
+                    if saw_c14n {
+                        return Ok(None);
+                    }
+                    let Some(m) = C14nMode::from_uri(t_uri) else {
+                        return Ok(None);
+                    };
+                    ref_c14n_mode = m;
+                    ref_incl_prefixes = read_inclusive_prefixes(&sig_doc, t_node);
+                    saw_c14n = true;
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+    if !saw_enveloped {
+        // Without enveloped-signature transform, <Signature> itself would be hashed.
+        return Ok(None);
+    }
+
+    let Some(digest_method_node) =
+        find_child_element(&sig_doc, reference, ns::DSIG, ns::node::DIGEST_METHOD)
+    else {
+        return Ok(None);
+    };
+    let Some(digest_uri) = sig_doc
+        .element(digest_method_node)
+        .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
+    else {
+        return Ok(None);
+    };
+    let Some(digest_value_node) =
+        find_child_element(&sig_doc, reference, ns::DSIG, ns::node::DIGEST_VALUE)
+    else {
+        return Ok(None);
+    };
+    let expected_b64 = element_text(&sig_doc, digest_value_node)
+        .unwrap_or("")
+        .trim();
+    let expected_clean: String = expected_b64
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    use base64::Engine;
+    let Ok(expected_digest) = base64::engine::general_purpose::STANDARD.decode(&expected_clean)
+    else {
+        return Ok(None);
+    };
+
+    let ref_incl_strs: Vec<&str> = ref_incl_prefixes.iter().map(String::as_str).collect();
+    let initial_id_strs: Vec<&str> = sig_id_map.keys().map(String::as_str).collect();
+    let stream_opts = StreamOptions {
+        mode: ref_c14n_mode,
+        inclusive_prefixes: &ref_incl_strs,
+        emit_comments: uri_includes_comments && ref_c14n_mode.with_comments(),
+        include_top_level_misc,
+        skip_range: Some(sig_info.sig_range.clone()),
+        id_attrs: &id_attrs,
+        initial_ids: &initial_id_strs,
+        expected_root_id: None,
+    };
+
+    let (computed_digest, stream_res) = crate::digest_sink::compute_digest_streaming(
+        digest_uri,
+        xml.len(),
+        |sink| try_stream_canonicalize(xml, &stream_opts, sink),
+        |sink| try_stream_canonicalize(xml, &stream_opts, sink),
+    )?;
+
+    let Some(sinfo) = stream_res else {
+        return Ok(None);
+    };
+
+    if let Some(dup) = sinfo.duplicate_id {
+        return Err(Error::XmlStructure(format!("duplicate ID: {dup}")));
+    }
+
+    let vref = VerifiedReference {
+        uri: uri.to_owned(),
+        resolved_node,
+        digest_verified: true,
+    };
+
+    if computed_digest != expected_digest {
+        return Ok(Some(VerifyResult::Invalid {
+            reason: format!(
+                "Reference digest failed: URI={uri}: expected digest does not match computed digest"
+            ),
+        }));
+    }
+
+    // Complete SignedInfo C14N + SignatureValue verification using the tiny `sig_doc`
+    // and map the returned signature_node back to the full document's NodeId.
+    let result = verify_signed_info_and_value(
+        ctx,
+        &sig_doc,
+        sig_node,
+        signed_info,
+        si_c14n_mode,
+        c14n_method_node,
+        &sig_id_map,
+        vec![vref],
+        NodeId::new(sig_info.sig_node_index),
+    )?;
+    Ok(Some(result))
+}
+
+/// Parsed plan for verifying a root-level enveloped `<ds:Signature>` fragment
+/// whose payload C14N digest is computed externally (e.g. streamed directly
+/// from a caller's live DOM arena).
+#[derive(Debug, Clone)]
+pub struct EnvelopedSigVerifyPlan {
+    /// Digest algorithm URI (e.g. `http://www.w3.org/2001/04/xmlenc#sha256`).
+    pub digest_uri: String,
+    /// `true` for Exclusive C14N 1.0, `false` for Inclusive C14N 1.0.
+    pub exclusive: bool,
+    /// Whether comments are included in the canonicalized payload.
+    pub emit_comments: bool,
+    /// Whether top-level comments/PIs outside the document element are included.
+    pub include_top_level_misc: bool,
+    /// Exclusive C14N InclusiveNamespaces PrefixList, if any.
+    pub inclusive_prefixes: Vec<String>,
+    /// IDs declared inside `<ds:Signature>` itself (to check against body IDs).
+    pub sig_ids: Vec<String>,
+    /// Reference URI attribute.
+    uri: String,
+    /// Expected decoded digest bytes from `<DigestValue>`.
+    expected_digest: Vec<u8>,
+    /// Reported `NodeId` of the document element (if `#id` reference).
+    resolved_node: Option<NodeId>,
+    /// Reported `NodeId` of `<ds:Signature>`.
+    reported_sig_node: NodeId,
+    /// Wrapped XML string carrying `<_bwrap xmlns:...><ds:Signature>...</ds:Signature></_bwrap>`.
+    wrapped_sig_xml: String,
+    /// SignedInfo C14N mode.
+    si_c14n_mode: C14nMode,
+}
+
+/// Inspect a standalone `<ds:Signature>` XML fragment extracted from the first
+/// direct child of a document element and return an [`EnvelopedSigVerifyPlan`]
+/// if it matches the fast single-reference enveloped+C14N shape.
+///
+/// Returns `None` for any non-standard shape so callers fall back to full
+/// document verification.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_enveloped_signature_fragment(
+    ctx: &DsigContext,
+    sig_xml: &str,
+    root_node_index: usize,
+    sig_node_index: usize,
+    root_ids: &[String],
+    root_ns_decls: &[(String, String)],
+    root_has_xml_attrs: bool,
+) -> Option<EnvelopedSigVerifyPlan> {
+    if ctx.debug {
+        return None;
+    }
+
+    let mut id_attrs: Vec<&str> = vec!["Id", "ID", "id", "AssertionID"];
+    id_attrs.extend(ctx.id_attrs.iter().map(String::as_str));
+
+    let mut wrapped = String::with_capacity(sig_xml.len() + 512);
+    wrapped.push_str("<_bwrap");
+    for (pfx, uri) in root_ns_decls {
+        wrapped.push_str(" xmlns");
+        if !pfx.is_empty() {
+            wrapped.push(':');
+            wrapped.push_str(pfx);
+        }
+        wrapped.push_str("=\"");
+        wrapped.push_str(&bergshamra_c14n::escape::escape_attr(uri));
+        wrapped.push('"');
+    }
+    wrapped.push('>');
+    wrapped.push_str(sig_xml);
+    wrapped.push_str("</_bwrap>");
+
+    let sig_doc = uppsala::parse(&wrapped).ok()?;
+    let wrap_root = sig_doc.document_element()?;
+    let sig_node = find_child_element(&sig_doc, wrap_root, ns::DSIG, ns::node::SIGNATURE)?;
+    let sig_id_map = build_id_map(&sig_doc, &id_attrs).ok()?;
+    let signed_info = find_child_element(&sig_doc, sig_node, ns::DSIG, ns::node::SIGNED_INFO)?;
+    let c14n_method_node = find_child_element(
+        &sig_doc,
+        signed_info,
+        ns::DSIG,
+        ns::node::CANONICALIZATION_METHOD,
+    )?;
+    let c14n_uri = sig_doc
+        .element(c14n_method_node)
+        .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))?;
+    let si_c14n_mode = C14nMode::from_uri(c14n_uri)?;
+    if matches!(
+        si_c14n_mode,
+        C14nMode::Inclusive11 | C14nMode::Inclusive11WithComments
+    ) || (!si_c14n_mode.is_exclusive() && root_has_xml_attrs)
+    {
+        return None;
+    }
+
+    if let Some(ki) = find_child_element(&sig_doc, sig_node, ns::DSIG, ns::node::KEY_INFO) {
+        if find_child_element(&sig_doc, ki, ns::DSIG, ns::node::RETRIEVAL_METHOD).is_some()
+            || find_child_element(&sig_doc, ki, ns::DSIG11, ns::node::KEY_INFO_REFERENCE).is_some()
+        {
+            return None;
+        }
+    }
+
+    let references = find_child_elements(&sig_doc, signed_info, ns::DSIG, ns::node::REFERENCE);
+    if references.len() != 1 {
+        return None;
+    }
+    let reference = references[0];
+    let uri = sig_doc
+        .element(reference)
+        .and_then(|e| e.get_attribute(ns::attr::URI))
+        .unwrap_or("");
+    if uri.starts_with("cid:") {
+        return None;
+    }
+
+    let (include_top_level_misc, uri_includes_comments, resolved_node) = if uri.is_empty() {
+        (true, false, None)
+    } else {
+        let fragment = xpath::parse_same_document_ref(uri)?;
+        if fragment == "xpointer(/)" {
+            (true, true, None)
+        } else {
+            let is_xpointer = xpath::parse_xpointer_id(fragment).is_some();
+            let frag_id = xpath::parse_xpointer_id(fragment).unwrap_or(fragment);
+            if !root_ids.iter().any(|rid| rid == frag_id) {
+                return None;
+            }
+            (false, is_xpointer, Some(NodeId::new(root_node_index)))
+        }
+    };
+
+    let transforms_node = find_child_element(&sig_doc, reference, ns::DSIG, ns::node::TRANSFORMS);
+    let mut ref_c14n_mode = C14nMode::Inclusive;
+    let mut inclusive_prefixes: Vec<String> = Vec::new();
+    let mut saw_enveloped = false;
+    let mut saw_c14n = false;
+    if let Some(t_parent) = transforms_node {
+        for t_node in sig_doc.children_iter(t_parent) {
+            let is_transform = sig_doc
+                .element(t_node)
+                .is_some_and(|e| &*e.name.local_name == ns::node::TRANSFORM);
+            if !is_transform {
+                continue;
+            }
+            let t_uri = sig_doc
+                .element(t_node)
+                .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))?;
+            match t_uri {
+                algorithm::ENVELOPED_SIGNATURE => {
+                    if saw_c14n || saw_enveloped {
+                        return None;
+                    }
+                    saw_enveloped = true;
+                }
+                algorithm::C14N
+                | algorithm::C14N_WITH_COMMENTS
+                | algorithm::EXC_C14N
+                | algorithm::EXC_C14N_WITH_COMMENTS => {
+                    if saw_c14n {
+                        return None;
+                    }
+                    ref_c14n_mode = C14nMode::from_uri(t_uri)?;
+                    inclusive_prefixes = read_inclusive_prefixes(&sig_doc, t_node);
+                    saw_c14n = true;
+                }
+                _ => return None,
+            }
+        }
+    }
+    if !saw_enveloped {
+        return None;
+    }
+
+    let digest_method_node =
+        find_child_element(&sig_doc, reference, ns::DSIG, ns::node::DIGEST_METHOD)?;
+    let digest_uri = sig_doc
+        .element(digest_method_node)
+        .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))?
+        .to_owned();
+    let digest_value_node =
+        find_child_element(&sig_doc, reference, ns::DSIG, ns::node::DIGEST_VALUE)?;
+    let expected_b64 = element_text(&sig_doc, digest_value_node)
+        .unwrap_or("")
+        .trim();
+    let expected_clean: String = expected_b64
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    use base64::Engine;
+    let expected_digest = base64::engine::general_purpose::STANDARD
+        .decode(&expected_clean)
+        .ok()?;
+
+    Some(EnvelopedSigVerifyPlan {
+        digest_uri,
+        exclusive: ref_c14n_mode.is_exclusive(),
+        emit_comments: uri_includes_comments && ref_c14n_mode.with_comments(),
+        include_top_level_misc,
+        inclusive_prefixes,
+        sig_ids: sig_id_map.into_keys().collect(),
+        uri: uri.to_owned(),
+        expected_digest,
+        resolved_node,
+        reported_sig_node: NodeId::new(sig_node_index),
+        wrapped_sig_xml: wrapped,
+        si_c14n_mode,
+    })
+}
+
+/// Complete verification for an [`EnvelopedSigVerifyPlan`] using the externally
+/// computed reference digest bytes.
+pub fn verify_enveloped_signature_with_digest(
+    ctx: &DsigContext,
+    plan: &EnvelopedSigVerifyPlan,
+    computed_digest: &[u8],
+) -> Result<VerifyResult, Error> {
+    let vref = VerifiedReference {
+        uri: plan.uri.clone(),
+        resolved_node: plan.resolved_node,
+        digest_verified: true,
+    };
+    if computed_digest != plan.expected_digest.as_slice() {
+        return Ok(VerifyResult::Invalid {
+            reason: format!(
+                "Reference digest failed: URI={}: expected digest does not match computed digest",
+                plan.uri
+            ),
+        });
+    }
+
+    let sig_doc =
+        uppsala::parse(&plan.wrapped_sig_xml).map_err(|e| Error::XmlParse(e.to_string()))?;
+    let wrap_root = sig_doc
+        .document_element()
+        .ok_or_else(|| Error::MissingElement("wrapper root".into()))?;
+    let sig_node = find_child_element(&sig_doc, wrap_root, ns::DSIG, ns::node::SIGNATURE)
+        .ok_or_else(|| Error::MissingElement("Signature".into()))?;
+    let signed_info = find_child_element(&sig_doc, sig_node, ns::DSIG, ns::node::SIGNED_INFO)
+        .ok_or_else(|| Error::MissingElement("SignedInfo".into()))?;
+    let c14n_method_node = find_child_element(
+        &sig_doc,
+        signed_info,
+        ns::DSIG,
+        ns::node::CANONICALIZATION_METHOD,
+    )
+    .ok_or_else(|| Error::MissingElement("CanonicalizationMethod".into()))?;
+
+    let mut id_attrs: Vec<&str> = vec!["Id", "ID", "id", "AssertionID"];
+    id_attrs.extend(ctx.id_attrs.iter().map(String::as_str));
+    let sig_id_map = build_id_map(&sig_doc, &id_attrs)?;
+
+    verify_signed_info_and_value(
+        ctx,
+        &sig_doc,
+        sig_node,
+        signed_info,
+        plan.si_c14n_mode,
+        c14n_method_node,
+        &sig_id_map,
+        vec![vref],
+        plan.reported_sig_node,
+    )
+}
+
+/// Complete verification of `<SignedInfo>` C14N and `<SignatureValue>` once all
+/// `<Reference>` digests have already been verified.
+#[allow(clippy::too_many_arguments)]
+fn verify_signed_info_and_value(
+    ctx: &DsigContext,
+    doc: &Document<'_>,
+    sig_node: NodeId,
+    signed_info: NodeId,
+    c14n_mode: C14nMode,
+    c14n_method_node: NodeId,
+    id_map: &HashMap<String, NodeId>,
+    verified_refs: Vec<VerifiedReference>,
+    reported_sig_node: NodeId,
+) -> Result<VerifyResult, Error> {
+    let sig_method_node =
+        find_child_element(doc, signed_info, ns::DSIG, ns::node::SIGNATURE_METHOD)
+            .ok_or_else(|| Error::MissingElement("SignatureMethod".into()))?;
+    let sig_method_uri = doc
+        .element(sig_method_node)
+        .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
+        .ok_or_else(|| Error::MissingAttribute("Algorithm on SignatureMethod".into()))?;
+
+    let hmac_output_length_bits: Option<usize> =
+        if bergshamra_crypto::sign::is_hmac_algorithm(sig_method_uri) {
+            if let Some(len_node) =
+                find_child_element(doc, sig_method_node, ns::DSIG, ns::node::HMAC_OUTPUT_LENGTH)
+            {
+                let len_text = element_text(doc, len_node).unwrap_or("").trim();
+                let bits: usize = len_text
+                    .parse()
+                    .map_err(|_| Error::XmlStructure("invalid HMACOutputLength value".into()))?;
+                if !bits.is_multiple_of(8) {
+                    return Ok(VerifyResult::Invalid {
+                        reason: "HMACOutputLength must be a multiple of 8".into(),
+                    });
+                }
+                if ctx.hmac_min_out_len > 0 && bits < ctx.hmac_min_out_len {
+                    return Ok(VerifyResult::Invalid {
+                        reason: format!(
+                            "HMACOutputLength {bits} bits is below minimum {} bits (CVE-2009-0217)",
+                            ctx.hmac_min_out_len
+                        ),
+                    });
+                }
+                Some(bits)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    let pq_context: Option<Vec<u8>> = if bergshamra_crypto::sign::is_pq_algorithm(sig_method_uri) {
+        let ctx_node = find_child_element(
+            doc,
+            sig_method_node,
+            ns::XMLSEC_PQ,
+            ns::node::MLDSA_CONTEXT_STRING,
+        )
+        .or_else(|| {
+            find_child_element(
+                doc,
+                sig_method_node,
+                ns::XMLSEC_PQ,
+                ns::node::SLHDSA_CONTEXT_STRING,
+            )
+        });
+        if let Some(cn) = ctx_node {
+            let b64 = element_text(doc, cn).unwrap_or("").trim();
+            if b64.is_empty() {
+                None
+            } else {
+                use base64::Engine;
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| Error::Base64(format!("PQ context string: {e}")))?;
+                Some(decoded)
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let inclusive_prefixes = read_inclusive_prefixes(doc, c14n_method_node);
+    let signed_info_ns = NodeSet::tree_without_comments(signed_info, doc);
+    let c14n_signed_info = bergshamra_c14n::canonicalize_doc(
+        doc,
+        c14n_mode,
+        Some(&signed_info_ns),
+        &inclusive_prefixes,
+    )?;
+
+    let sig_value_node = find_child_element(doc, sig_node, ns::DSIG, ns::node::SIGNATURE_VALUE)
+        .ok_or_else(|| Error::MissingElement("SignatureValue".into()))?;
+    let sig_value_b64 = element_text(doc, sig_value_node).unwrap_or("").trim();
+    let sig_value_clean: String = sig_value_b64
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    use base64::Engine;
+    let sig_value = base64::engine::general_purpose::STANDARD
+        .decode(&sig_value_clean)
+        .map_err(|e| Error::Base64(format!("SignatureValue: {e}")))?;
+
+    if let Some(bits) = hmac_output_length_bits {
+        let expected_bytes = bits / 8;
+        if sig_value.len() != expected_bytes {
+            return Ok(VerifyResult::Invalid {
+                reason: format!(
+                    "SignatureValue length {} bytes does not match HMACOutputLength {} bits ({} bytes)",
+                    sig_value.len(), bits, expected_bytes
+                ),
+            });
+        }
+    }
+
+    if let Some(ref hsm_verifier) = ctx.hsm_verifier {
+        if !bergshamra_crypto::sign::uri_matches_algorithm(sig_method_uri, hsm_verifier.algorithm())
+        {
+            let verifier_uri =
+                bergshamra_crypto::sign::kryptering_algorithm_uri(hsm_verifier.algorithm());
+            return Ok(VerifyResult::Invalid {
+                reason: format!(
+                    "SignatureMethod {sig_method_uri} does not match HSM verifier algorithm {:?} (URI {})",
+                    hsm_verifier.algorithm(),
+                    verifier_uri.unwrap_or("<unmapped>"),
+                ),
+            });
+        }
+        let valid = hsm_verifier
+            .verify(&c14n_signed_info, &sig_value)
+            .map_err(crate::map_kryptering_err)?;
+        return if valid {
+            if let Some(reason) = reference_digest_policy_failure(ctx, &verified_refs) {
+                Ok(VerifyResult::Invalid {
+                    reason: reason.to_owned(),
+                })
+            } else {
+                Ok(VerifyResult::Valid {
+                    signature_node: reported_sig_node,
+                    references: verified_refs,
+                    key_info: VerifiedKeyInfo {
+                        algorithm: format!("{:?}", hsm_verifier.algorithm()),
+                        key_name: None,
+                        x509_chain: Vec::new(),
+                    },
+                })
+            }
+        } else {
+            Ok(VerifyResult::Invalid {
+                reason: "signature value verification failed (HSM)".into(),
+            })
+        };
+    }
+
+    let sig_alg = bergshamra_crypto::sign::from_uri_with_context(sig_method_uri, pq_context)?;
+    let check = SignatureCheck {
+        algorithm: &*sig_alg,
+        method_uri: sig_method_uri,
+        signed_info: &c14n_signed_info,
+        signature: &sig_value,
+        hmac_output_length_bits,
+    };
+    let key_info_node = find_child_element(doc, sig_node, ns::DSIG, ns::node::KEY_INFO);
+
+    if ctx.trusted_keys_only {
+        let effective_ki =
+            key_info_node.map(|ki| resolve_key_info_reference(doc, ki, id_map).unwrap_or(ki));
+        return verify_with_trusted_keys(
+            ctx,
+            doc,
+            effective_ki,
+            &check,
+            reported_sig_node,
+            verified_refs,
+        );
+    }
+
+    let mut source = KeySource::default();
+    #[allow(unused_assignments)]
+    let mut extracted_key: Option<bergshamra_keys::Key> = None;
+    let key = if let Some(ki) = key_info_node {
+        let effective_ki = resolve_key_info_reference(doc, ki, id_map).unwrap_or(ki);
+        let prefer_anchorable_inline_key = !ctx.insecure
+            && ctx.keys_manager.has_trusted_certs()
+            && !ctx.allow_raw_inline_keyinfo_with_trust_anchors;
+        let inline_key = if prefer_anchorable_inline_key {
+            bergshamra_keys::keyinfo::extract_x509_key_value(effective_ki, doc)
+                .or_else(|| bergshamra_keys::keyinfo::extract_key_value(effective_ki, doc))
+        } else {
+            bergshamra_keys::keyinfo::extract_key_value(effective_ki, doc)
+        };
+        extracted_key = if let Some(key) = inline_key {
+            source.from_raw_inline_keyinfo = key.x509_chain.is_empty();
+            Some(key)
+        } else {
+            try_unwrap_encrypted_key(doc, effective_ki, &ctx.keys_manager).ok()
+        }
+        .or_else(|| {
+            try_resolve_retrieval_method(doc, effective_ki, ctx.base_dir.as_deref(), &ctx.url_maps)
+        })
+        .or_else(|| try_resolve_retrieval_method_inline(doc, effective_ki, id_map));
+        if let Some(ref ek) = extracted_key {
+            if !ek.x509_chain.is_empty() {
+                source.from_x509 = true;
+            }
+            ek
+        } else {
+            let k =
+                bergshamra_keys::keyinfo::resolve_key_info(effective_ki, doc, &ctx.keys_manager)?;
+            source.from_manager = true;
+            k
+        }
+    } else {
+        let k = ctx.keys_manager.first_key()?;
+        source.from_manager = true;
+        k
+    };
+
+    if check_signature_value(ctx, key, source, &check)? {
+        Ok(valid_result(ctx, reported_sig_node, verified_refs, key))
+    } else {
+        Ok(VerifyResult::Invalid {
+            reason: "signature value verification failed".into(),
+        })
+    }
 }
 
 /// Verify the first `<Signature>` element in an already-parsed document.
@@ -1020,36 +1794,6 @@ fn compare_reference_digest(
     }
 }
 
-/// C14N sink that feeds canonical bytes into a digest stream.
-///
-/// Verification only needs the digest result on the fast path, so this avoids
-/// holding the full canonicalized reference bytes unless `--debug` requested
-/// them.
-struct ReferenceDigestSink {
-    inner: Box<dyn digest::DigestAlgorithm>,
-}
-
-impl ReferenceDigestSink {
-    /// Create a digest sink for an XML Security digest algorithm URI.
-    fn new(uri: &str) -> Result<Self, Error> {
-        Ok(Self {
-            inner: digest::from_uri(uri)?,
-        })
-    }
-
-    /// Finalize the digest stream and return the computed digest bytes.
-    fn finalize(self) -> Result<Vec<u8>, Error> {
-        self.inner.finalize()
-    }
-}
-
-impl bergshamra_c14n::C14nSink for ReferenceDigestSink {
-    /// Feed canonicalized bytes into the underlying digest.
-    fn write(&mut self, bytes: &[u8]) {
-        self.inner.update(bytes);
-    }
-}
-
 /// Fast-path reference bytes plus the resolved same-document node, when known.
 type FastReferenceBytes = (Vec<u8>, Option<NodeId>);
 
@@ -1081,15 +1825,30 @@ fn try_fast_reference_digest(
         return Ok(None);
     };
 
-    let mut sink = ReferenceDigestSink::new(digest_uri)?;
-    bergshamra_c14n::canonicalize_doc_to(
-        doc,
-        c14n_mode,
-        node_set.as_ref(),
-        &inclusive_prefixes,
-        &mut sink,
+    let size_hint = doc.input_text().len();
+    let (digest_bytes, ()) = crate::digest_sink::compute_digest_streaming(
+        digest_uri,
+        size_hint,
+        |sink| {
+            bergshamra_c14n::canonicalize_doc_to(
+                doc,
+                c14n_mode,
+                node_set.as_ref(),
+                &inclusive_prefixes,
+                sink,
+            )
+        },
+        |sink| {
+            bergshamra_c14n::canonicalize_doc_to(
+                doc,
+                c14n_mode,
+                node_set.as_ref(),
+                &inclusive_prefixes,
+                sink,
+            )
+        },
     )?;
-    Ok(Some((sink.finalize()?, resolved_node)))
+    Ok(Some((digest_bytes, resolved_node)))
 }
 
 /// Return canonicalized reference bytes through the fast path.
@@ -3753,22 +4512,37 @@ fn resolve_key_info_reference(
 }
 
 fn build_id_map(doc: &Document<'_>, attr_names: &[&str]) -> Result<HashMap<String, NodeId>, Error> {
+    const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
     let mut map = HashMap::new();
+    let mut first_bytes = [false; 256];
+    for &name in attr_names {
+        if let Some(&b) = name.as_bytes().first() {
+            first_bytes[b as usize] = true;
+        }
+    }
+    let mut dup_err: Option<String> = None;
     for id in doc.descendants(doc.root()) {
-        if let Some(elem) = doc.element(id) {
-            for attr_name in attr_names {
-                if let Some(val) = elem.get_attribute(attr_name) {
-                    if map.insert(val.to_owned(), id).is_some() {
-                        return Err(Error::XmlStructure(format!("duplicate ID: {val}")));
-                    }
-                }
+        if !doc.has_attributes(id) {
+            continue;
+        }
+        doc.for_each_attribute_full(id, |ns_uri, _prefix, local_name, val| {
+            if dup_err.is_some() {
+                return;
             }
-            // Also check xml:id
-            if let Some(val) = elem.get_attribute("xml:id") {
-                if map.insert(val.to_owned(), id).is_some() {
-                    return Err(Error::XmlStructure(format!("duplicate ID: {val}")));
+            let is_id = match ns_uri {
+                None => {
+                    let b0 = local_name.as_bytes().first().copied().unwrap_or(0);
+                    first_bytes[b0 as usize] && attr_names.contains(&local_name)
                 }
+                Some(XML_NS) => local_name == "id",
+                Some(_) => false,
+            };
+            if is_id && map.insert(val.to_owned(), id).is_some() {
+                dup_err = Some(val.to_owned());
             }
+        });
+        if let Some(dup) = dup_err {
+            return Err(Error::XmlStructure(format!("duplicate ID: {dup}")));
         }
     }
     Ok(map)
