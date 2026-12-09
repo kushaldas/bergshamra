@@ -184,3 +184,175 @@ where
         Ok((digest, res))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bergshamra_core::algorithm;
+    use std::time::Duration;
+
+    /// Run `f` on its own thread so a pipeline deadlock fails the test instead
+    /// of hanging the whole test binary.
+    fn with_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(60))
+            .expect("pipelined digest did not finish (deadlock or worker panic)")
+    }
+
+    /// Deterministic, non-repeating-per-chunk byte stream so reordered,
+    /// dropped or duplicated chunks change the digest.
+    fn pattern(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// Feed `data` through a mix of `write_byte` and `write` calls whose sizes
+    /// sit below, at, and above the chunk capacity.
+    fn mixed_writes<S: C14nSink>(sink: &mut S, data: &[u8]) {
+        let sizes = [
+            1,
+            7,
+            PIPE_CHUNK_CAPACITY - 1,
+            0,
+            PIPE_CHUNK_CAPACITY,
+            3,
+            PIPE_CHUNK_CAPACITY + 1,
+            2 * PIPE_CHUNK_CAPACITY + 513,
+            4096,
+            INLINE_BUF_CAPACITY,
+        ];
+        let mut rest = data;
+        let mut turn = 0usize;
+        while !rest.is_empty() {
+            if turn.is_multiple_of(3) {
+                sink.write_byte(rest[0]);
+                rest = &rest[1..];
+            } else {
+                let take = sizes[turn % sizes.len()].min(rest.len());
+                sink.write(&rest[..take]);
+                rest = &rest[take..];
+            }
+            turn += 1;
+        }
+    }
+
+    #[test]
+    fn pipelined_mixed_writes_match_one_shot_digest() {
+        // Several times the buffer pool, so every buffer is recycled.
+        let len = 3 * PIPE_POOL_BUFFERS * PIPE_CHUNK_CAPACITY + 12_345;
+        assert!(len >= PIPELINE_THRESHOLD);
+        for uri in [algorithm::SHA1, algorithm::SHA256, algorithm::SHA512] {
+            let data = pattern(len);
+            let expected = bergshamra_crypto::digest::digest(uri, &data).unwrap();
+            let (digest, written) = with_timeout(move || {
+                compute_digest_streaming(
+                    uri,
+                    PIPELINE_THRESHOLD,
+                    |_inline| -> Result<usize, Error> {
+                        panic!("size_hint at the threshold must take the pipelined branch")
+                    },
+                    |sink| {
+                        mixed_writes(sink, &data);
+                        Ok(data.len())
+                    },
+                )
+            })
+            .unwrap();
+            assert_eq!(written, len);
+            assert_eq!(digest, expected, "{uri}");
+        }
+    }
+
+    #[test]
+    fn pipelined_and_inline_branches_agree_at_chunk_boundaries() {
+        for len in [
+            0,
+            1,
+            PIPE_CHUNK_CAPACITY - 1,
+            PIPE_CHUNK_CAPACITY,
+            PIPE_CHUNK_CAPACITY + 1,
+            PIPE_POOL_BUFFERS * PIPE_CHUNK_CAPACITY,
+            PIPE_POOL_BUFFERS * PIPE_CHUNK_CAPACITY + 1,
+        ] {
+            let data = pattern(len);
+            let expected = bergshamra_crypto::digest::digest(algorithm::SHA256, &data).unwrap();
+
+            let inline_data = data.clone();
+            let (inline, ()) = compute_digest_streaming(
+                algorithm::SHA256,
+                PIPELINE_THRESHOLD - 1,
+                |sink| {
+                    mixed_writes(sink, &inline_data);
+                    Ok(())
+                },
+                |_pipelined| -> Result<(), Error> {
+                    panic!("size_hint below the threshold must take the inline branch")
+                },
+            )
+            .unwrap();
+            assert_eq!(inline, expected, "inline, len {len}");
+
+            let (pipelined, ()) = with_timeout(move || {
+                compute_digest_streaming(
+                    algorithm::SHA256,
+                    usize::MAX,
+                    |_inline| -> Result<(), Error> { panic!("expected the pipelined branch") },
+                    |sink| {
+                        mixed_writes(sink, &data);
+                        Ok(())
+                    },
+                )
+            })
+            .unwrap();
+            assert_eq!(pipelined, expected, "pipelined, len {len}");
+        }
+    }
+
+    #[test]
+    fn pipelined_producer_error_shuts_down_the_hasher() {
+        // Fail before any write, mid-chunk, and after cycling the whole pool.
+        for written_before_error in [
+            0,
+            17,
+            PIPE_CHUNK_CAPACITY + 1,
+            3 * PIPE_POOL_BUFFERS * PIPE_CHUNK_CAPACITY + 5,
+        ] {
+            let result = with_timeout(move || {
+                compute_digest_streaming(
+                    algorithm::SHA256,
+                    PIPELINE_THRESHOLD,
+                    |_inline| -> Result<(), Error> { panic!("expected the pipelined branch") },
+                    |sink| -> Result<(), Error> {
+                        mixed_writes(sink, &pattern(written_before_error));
+                        Err(Error::XmlStructure("producer failed".into()))
+                    },
+                )
+            });
+            assert!(
+                matches!(&result, Err(Error::XmlStructure(msg)) if msg == "producer failed"),
+                "{written_before_error} bytes before error: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pipelined_branch_rejects_unknown_digest_before_producing() {
+        let result = compute_digest_streaming(
+            "urn:not-a-digest",
+            PIPELINE_THRESHOLD,
+            |_inline| -> Result<(), Error> { panic!("producer must not run") },
+            |_pipelined| -> Result<(), Error> { panic!("producer must not run") },
+        );
+        assert!(result.is_err());
+    }
+}

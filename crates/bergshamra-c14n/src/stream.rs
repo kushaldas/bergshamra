@@ -1460,6 +1460,49 @@ fn find_matching_element_end(
 
 const PARALLEL_MIN_BYTES: usize = 2 * 1024 * 1024;
 
+/// ID values already seen on the element being scanned.
+///
+/// The same value repeated on one element names one element and is not a
+/// duplicate, so each start tag needs its own dedup set. Almost every element
+/// carries at most one ID, so values are kept in a small vector; an element
+/// with many ID attributes (for example `p1:Id`, `p2:Id`, ... on attacker
+/// supplied input) spills into a hash set so the scan stays linear.
+#[derive(Default)]
+struct ElemIdSet<'a> {
+    small: Vec<Cow<'a, str>>,
+    large: FxHashSet<Cow<'a, str>>,
+}
+
+impl<'a> ElemIdSet<'a> {
+    const INLINE_LIMIT: usize = 8;
+
+    #[inline]
+    fn clear(&mut self) {
+        self.small.clear();
+        if !self.large.is_empty() {
+            self.large.clear();
+        }
+    }
+
+    /// Record `key`, returning `true` when this element had not carried it yet.
+    #[inline]
+    fn insert(&mut self, key: Cow<'a, str>) -> bool {
+        if !self.large.is_empty() {
+            return self.large.insert(key);
+        }
+        if self.small.contains(&key) {
+            return false;
+        }
+        if self.small.len() < Self::INLINE_LIMIT {
+            self.small.push(key);
+        } else {
+            self.large.extend(self.small.drain(..));
+            self.large.insert(key);
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SegmentExit {
     DoneRoot(usize),
@@ -1589,7 +1632,7 @@ fn run_stream_segment<'a, W: C14nSink>(
     let skip_end = cfg.skip_end;
     let track_ids = cfg.track_ids;
     let id_matcher = cfg.id_matcher;
-    let mut elem_ids: Vec<Cow<'a, str>> = Vec::new();
+    let mut elem_ids: ElemIdSet<'a> = ElemIdSet::default();
 
     let mut scratch = String::with_capacity(256);
     let mut raw_attrs: Vec<(&'a str, Option<usize>, ValRef<'a>)> = Vec::with_capacity(16);
@@ -1975,11 +2018,11 @@ fn run_stream_segment<'a, W: C14nSink>(
                     };
                     // The same value repeated on one element names one
                     // element and is not a duplicate.
-                    if !elem_ids.contains(&key) {
-                        elem_ids.push(key.clone());
-                        if !seen_ids.insert(key) && duplicate_id.is_none() {
-                            *duplicate_id = Some(val_str.to_owned());
-                        }
+                    if elem_ids.insert(key.clone())
+                        && !seen_ids.insert(key)
+                        && duplicate_id.is_none()
+                    {
+                        *duplicate_id = Some(val_str.to_owned());
                     }
                 }
             }
@@ -2104,7 +2147,7 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
         || opts.expected_root_id.is_some()
         || !opts.initial_ids.is_empty();
     let id_matcher = IdAttrMatcher::new(opts.id_attrs.iter().copied());
-    let mut root_elem_ids: Vec<Cow<'_, str>> = Vec::new();
+    let mut root_elem_ids: ElemIdSet<'_> = ElemIdSet::default();
     let mut seen_ids: FxHashSet<Cow<'_, str>> = FxHashSet::default();
     let mut duplicate_id: Option<String> = None;
     for &id_val in opts.initial_ids {
@@ -2320,11 +2363,11 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
                     ValRef::CleanBorrowed(s) | ValRef::RawBorrowed(s) => Cow::Borrowed(s),
                     ValRef::Scratch(s, e) => Cow::Owned(scratch[s..e].to_owned()),
                 };
-                if !root_elem_ids.contains(&key) {
-                    root_elem_ids.push(key.clone());
-                    if !seen_ids.insert(key) && duplicate_id.is_none() {
-                        duplicate_id = Some(val_str.to_owned());
-                    }
+                if root_elem_ids.insert(key.clone())
+                    && !seen_ids.insert(key)
+                    && duplicate_id.is_none()
+                {
+                    duplicate_id = Some(val_str.to_owned());
                 }
             }
         }
@@ -2808,6 +2851,76 @@ mod tests {
             assert_stream_matches_dom(xml, mode, &[]);
         }
         assert_stream_matches_dom(xml, C14nMode::Exclusive, &["unused"]);
+    }
+
+    #[test]
+    fn stream_many_id_attributes_on_one_element_dedup_per_element() {
+        // More ID attributes than `ElemIdSet::INLINE_LIMIT`, so the per-element
+        // dedup spills into its hash set, on both the root and a child.
+        const N: usize = 4 * ElemIdSet::INLINE_LIMIT + 3;
+        let build = |root_extra: &str, child_extra: &str, tail: &str| {
+            let mut xml = String::from("<root");
+            for i in 0..N {
+                xml.push_str(&format!(r#" xmlns:p{i}="urn:p{i}""#));
+            }
+            for i in 0..N {
+                xml.push_str(&format!(r#" p{i}:Id="r{i}""#));
+            }
+            xml.push_str(root_extra);
+            xml.push_str("><child");
+            for i in 0..N {
+                xml.push_str(&format!(r#" p{i}:Id="c{i}""#));
+            }
+            xml.push_str(child_extra);
+            xml.push_str("/>");
+            xml.push_str(tail);
+            xml.push_str("</root>");
+            xml
+        };
+        let run = |xml: &str| {
+            let mut out = Vec::new();
+            let opts = StreamOptions {
+                mode: C14nMode::Exclusive,
+                inclusive_prefixes: &[],
+                emit_comments: false,
+                include_top_level_misc: false,
+                skip_range: None,
+                id_attrs: &["Id", "ID", "id", "AssertionID"],
+                initial_ids: &[],
+                expected_root_id: None,
+            };
+            try_stream_canonicalize(xml, &opts, &mut out)
+                .unwrap()
+                .expect("streaming path")
+                .duplicate_id
+        };
+
+        // All values distinct: no duplicate.
+        assert_eq!(run(&build("", "", "")), None);
+        // A value repeated on the same element (first and last attribute,
+        // i.e. before and after the spill) still names one element.
+        let last = N - 1;
+        assert_eq!(
+            run(&build(
+                &format!(r#" Id="r0" ID="r{last}""#),
+                &format!(r#" Id="c0" ID="c{last}""#),
+                ""
+            )),
+            None
+        );
+        // The same values on a different element are duplicates.
+        assert_eq!(
+            run(&build("", "", r#"<other Id="r0"/>"#)).as_deref(),
+            Some("r0")
+        );
+        assert_eq!(
+            run(&build("", "", &format!(r#"<other Id="c{last}"/>"#))),
+            Some(format!("c{last}"))
+        );
+        assert_eq!(
+            run(&build("", &format!(r#" ID="r{last}""#), "")),
+            Some(format!("r{last}"))
+        );
     }
 
     #[test]

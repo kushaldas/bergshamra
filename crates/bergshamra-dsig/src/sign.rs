@@ -55,16 +55,39 @@ pub fn sign(ctx: &DsigContext, template_xml: &str) -> Result<String, Error> {
 /// Returns an error when parsing, reference resolution, transform execution,
 /// digesting, key resolution, or signature generation fails.
 pub fn sign_owned(ctx: &DsigContext, result_xml: String) -> Result<String, Error> {
-    sign_owned_with_target(ctx, result_xml, |doc| {
-        find_element(doc, ns::DSIG, ns::node::SIGNATURE)
-    })
+    sign_owned_with_target(
+        ctx,
+        result_xml,
+        |doc| find_element(doc, ns::DSIG, ns::node::SIGNATURE),
+        false,
+    )
+}
+
+/// Restricts KeyInfo placeholder population to one subtree of the freshly
+/// parsed document. `None` searches the whole document.
+type KeyInfoScope<'f> = Option<&'f dyn Fn(&Document<'_>) -> Option<NodeId>>;
+
+/// Node below which a KeyInfo population helper looks for placeholders, or
+/// `None` when the scope names a node that is not in `doc`.
+fn key_info_search_root(doc: &Document<'_>, scope: KeyInfoScope<'_>) -> Option<NodeId> {
+    match scope {
+        Some(locate) => locate(doc),
+        None => Some(doc.root()),
+    }
 }
 
 /// Locate the same template after each reparse, since inserting a digest can shift node IDs.
+///
+/// With `scope_key_info_to_target`, KeyInfo placeholders (X509Data, KeyValue,
+/// DEREncodedKeyValue, EncryptedKey) are only filled inside the target
+/// Signature. Callers that insert their own Signature into a payload must set
+/// it: population runs after the digests are computed, so filling a
+/// placeholder that belongs to the payload would change signed bytes.
 fn sign_owned_with_target(
     ctx: &DsigContext,
     mut result_xml: String,
     signature_target: impl Fn(&Document<'_>) -> Option<NodeId>,
+    scope_key_info_to_target: bool,
 ) -> Result<String, Error> {
     let doc = uppsala::parse(&result_xml).map_err(|e| Error::XmlParse(e.to_string()))?;
 
@@ -542,19 +565,25 @@ fn sign_owned_with_target(
     if ctx.hsm_signer.is_none() {
         let key = ctx.keys_manager.first_key()?;
 
+        let scope: KeyInfoScope<'_> = if scope_key_info_to_target {
+            Some(&signature_target)
+        } else {
+            None
+        };
+
         // Populate empty X509Data with certificate(s) from the signing key
         if !key.x509_chain.is_empty() {
-            result_xml = populate_x509_data(&result_xml, &key.x509_chain)?;
+            result_xml = populate_x509_data(&result_xml, &key.x509_chain, scope)?;
         }
 
         // Populate empty KeyValue with the public key
-        result_xml = populate_key_value(&result_xml, &key.data)?;
+        result_xml = populate_key_value(&result_xml, &key.data, scope)?;
 
         // Populate empty DEREncodedKeyValue with SPKI DER
-        result_xml = populate_der_encoded_key_value(&result_xml, &key.data)?;
+        result_xml = populate_der_encoded_key_value(&result_xml, &key.data, scope)?;
 
         // Encrypt session key into EncryptedKey elements with empty CipherValue
-        result_xml = encrypt_session_key_in_template(&result_xml, key, &ctx.keys_manager)?;
+        result_xml = encrypt_session_key_in_template(&result_xml, key, &ctx.keys_manager, scope)?;
     }
 
     Ok(result_xml)
@@ -804,6 +833,12 @@ pub fn build_enveloped_signature_from_digest(
         // does not depend on whether the payload took the streaming path or
         // the DOM fallback. Only the wrapper holding the Signature is
         // re-parsed, and only when such a placeholder is present.
+        //
+        // `populate_x509_data_document` above only fills a childless
+        // `<X509Data/>`. An X509Data holding child templates
+        // (`<X509Certificate/>`, `<X509SubjectName/>`, `<X509IssuerSerial/>`,
+        // `<X509SKI/>`) is filled by the string helper the DOM signer uses.
+        let has_chain = !key.x509_chain.is_empty();
         let has_key_placeholder = sig_doc.descendants(sig_node).into_iter().any(|id| {
             sig_doc.element(id).is_some_and(|elem| {
                 let ns_uri = elem.name.namespace_uri.as_deref().unwrap_or("");
@@ -811,13 +846,26 @@ pub fn build_enveloped_signature_from_digest(
                 (local == ns::node::KEY_VALUE && ns_uri == ns::DSIG)
                     || (local == ns::node::DER_ENCODED_KEY_VALUE && ns_uri == ns::DSIG11)
                     || (local == "EncryptedKey" && (ns_uri == ns::ENC || ns_uri.is_empty()))
+                    || (has_chain
+                        && local == ns::node::X509_DATA
+                        && ns_uri == ns::DSIG
+                        && sig_doc
+                            .children(id)
+                            .iter()
+                            .any(|&child| sig_doc.element(child).is_some()))
             })
         });
         if has_key_placeholder {
+            // The wrapper holds nothing but the generated Signature, so the
+            // helpers need no narrower scope here.
             let mut wrapper_xml = sig_doc.node_to_xml_with_options(wrap_root, &compact);
-            wrapper_xml = populate_key_value(&wrapper_xml, &key.data)?;
-            wrapper_xml = populate_der_encoded_key_value(&wrapper_xml, &key.data)?;
-            wrapper_xml = encrypt_session_key_in_template(&wrapper_xml, key, &ctx.keys_manager)?;
+            if has_chain {
+                wrapper_xml = populate_x509_data(&wrapper_xml, &key.x509_chain, None)?;
+            }
+            wrapper_xml = populate_key_value(&wrapper_xml, &key.data, None)?;
+            wrapper_xml = populate_der_encoded_key_value(&wrapper_xml, &key.data, None)?;
+            wrapper_xml =
+                encrypt_session_key_in_template(&wrapper_xml, key, &ctx.keys_manager, None)?;
             let filled = uppsala::parse(&wrapper_xml)
                 .map_err(|e| Error::XmlParse(format!("populated signature template: {e}")))?;
             let filled_root = filled
@@ -985,10 +1033,15 @@ pub fn sign_enveloped_xml(
     template.push_str(&xml[..offset]);
     template.push_str(&signature);
     template.push_str(&xml[offset..]);
-    // The inserted template is the first child even when the root is itself a Signature.
-    sign_owned_with_target(ctx, template, |doc| {
-        doc.first_child(doc.document_element()?)
-    })
+    // The inserted template is the first child even when the root is itself a
+    // Signature. KeyInfo population is scoped to it so placeholders that are
+    // part of the (already digested) payload stay untouched.
+    sign_owned_with_target(
+        ctx,
+        template,
+        |doc| doc.first_child(doc.document_element()?),
+        true,
+    )
 }
 
 fn root_start_tag_end_pull(xml: &str) -> Result<usize, Error> {
@@ -1989,11 +2042,18 @@ fn extract_open_tag(raw_xml: &str) -> String {
 /// 1. `<X509Data/>` (self-closing, no children) — inserts X509Certificate elements
 /// 2. `<X509Data>` with empty child template elements like `<X509SubjectName/>`,
 ///    `<X509IssuerSerial/>`, `<X509SKI/>`, `<X509Certificate/>` — populates each
-fn populate_x509_data(xml: &str, x509_chain: &[Vec<u8>]) -> Result<String, Error> {
+fn populate_x509_data(
+    xml: &str,
+    x509_chain: &[Vec<u8>],
+    scope: KeyInfoScope<'_>,
+) -> Result<String, Error> {
     let doc = uppsala::parse(xml).map_err(|e| Error::XmlParse(e.to_string()))?;
+    let Some(search_root) = key_info_search_root(&doc, scope) else {
+        return Ok(xml.to_owned());
+    };
 
     // Find X509Data element in KeyInfo
-    let x509_data_id = doc.descendants(doc.root()).into_iter().find(|&id| {
+    let x509_data_id = doc.descendants(search_root).into_iter().find(|&id| {
         doc.element(id).is_some_and(|elem| {
             &*elem.name.local_name == ns::node::X509_DATA
                 && elem.name.namespace_uri.as_deref().unwrap_or("") == ns::DSIG
@@ -2368,10 +2428,14 @@ fn extract_ski(cert: &x509_cert::Certificate) -> Option<String> {
 fn populate_key_value(
     xml: &str,
     key_data: &bergshamra_keys::key::KeyData,
+    scope: KeyInfoScope<'_>,
 ) -> Result<String, Error> {
     let doc = uppsala::parse(xml).map_err(|e| Error::XmlParse(e.to_string()))?;
+    let Some(search_root) = key_info_search_root(&doc, scope) else {
+        return Ok(xml.to_owned());
+    };
 
-    let kv_id = doc.descendants(doc.root()).into_iter().find(|&id| {
+    let kv_id = doc.descendants(search_root).into_iter().find(|&id| {
         doc.element(id).is_some_and(|elem| {
             &*elem.name.local_name == ns::node::KEY_VALUE
                 && elem.name.namespace_uri.as_deref().unwrap_or("") == ns::DSIG
@@ -2421,10 +2485,14 @@ fn populate_key_value(
 fn populate_der_encoded_key_value(
     xml: &str,
     key_data: &bergshamra_keys::key::KeyData,
+    scope: KeyInfoScope<'_>,
 ) -> Result<String, Error> {
     let doc = uppsala::parse(xml).map_err(|e| Error::XmlParse(e.to_string()))?;
+    let Some(search_root) = key_info_search_root(&doc, scope) else {
+        return Ok(xml.to_owned());
+    };
 
-    let dek_id = doc.descendants(doc.root()).into_iter().find(|&id| {
+    let dek_id = doc.descendants(search_root).into_iter().find(|&id| {
         doc.element(id).is_some_and(|elem| {
             &*elem.name.local_name == ns::node::DER_ENCODED_KEY_VALUE
                 && elem.name.namespace_uri.as_deref().unwrap_or("") == ns::DSIG11
@@ -2503,6 +2571,7 @@ fn encrypt_session_key_in_template(
     xml: &str,
     signing_key: &bergshamra_keys::Key,
     manager: &bergshamra_keys::KeysManager,
+    scope: KeyInfoScope<'_>,
 ) -> Result<String, Error> {
     // Only relevant for symmetric signing keys (HMAC)
     let session_bytes = match signing_key.symmetric_key_bytes() {
@@ -2514,8 +2583,11 @@ fn encrypt_session_key_in_template(
 
     // Find EncryptedKey elements with empty CipherValue
     let mut replacements: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let Some(search_root) = key_info_search_root(&doc, scope) else {
+        return Ok(xml.to_owned());
+    };
 
-    for node_id in doc.descendants(doc.root()) {
+    for node_id in doc.descendants(search_root) {
         let elem = match doc.element(node_id) {
             Some(e) => e,
             None => continue,
@@ -3850,5 +3922,116 @@ mod tests {
             key_info_of(&fallback),
             "both paths must emit the same KeyInfo"
         );
+    }
+
+    /// Regression (PR #58 review): the DOM fallback of `sign_enveloped_xml`
+    /// fills KeyInfo placeholders only inside the Signature it inserted.
+    /// Population runs after the reference digest is computed, so filling a
+    /// placeholder owned by the payload would invalidate the new signature.
+    #[test]
+    fn sign_enveloped_xml_fallback_leaves_payload_key_info_placeholders_alone() {
+        let ctx = rsa_cert_signing_context();
+        let body = format!(
+            r#"<r xmlns:ds="{dsig}"><ds:KeyValue/><ds:X509Data/><ds:X509Data><ds:X509Certificate/></ds:X509Data><dsig11:DEREncodedKeyValue xmlns:dsig11="{dsig11}"/><d/></r>"#,
+            dsig = ns::DSIG,
+            dsig11 = ns::DSIG11,
+        );
+        let without_signature = |signed: &str| {
+            let start = signed.find("<ds:Signature").expect("Signature start");
+            let end =
+                signed.find("</ds:Signature>").expect("Signature end") + "</ds:Signature>".len();
+            format!("{}{}", &signed[..start], &signed[end..])
+        };
+
+        for key_info in [
+            // Default KeyInfo: the generated Signature has no KeyValue or
+            // DEREncodedKeyValue, so the first such placeholder in document
+            // order belongs to the payload.
+            None,
+            // No placeholder of any kind in the generated Signature.
+            Some("<ds:KeyInfo><ds:KeyName>signer</ds:KeyName></ds:KeyInfo>"),
+        ] {
+            let options = EnvelopedSignatureOptions::new(
+                None,
+                algorithm::RSA_SHA256,
+                algorithm::SHA256,
+                algorithm::EXC_C14N,
+                key_info,
+            );
+            for (label, prolog) in [("streaming", ""), ("DOM fallback", "<!DOCTYPE r>")] {
+                let payload = format!("{prolog}{body}");
+                let signed = sign_enveloped_xml(&ctx, &payload, options.clone())
+                    .unwrap_or_else(|e| panic!("{label} {key_info:?}: {e}"));
+                assert_eq!(
+                    without_signature(&signed),
+                    payload,
+                    "{label} {key_info:?}: payload modified after digesting"
+                );
+                let res = crate::verify::verify(&ctx, &signed).expect("verify");
+                assert!(res.is_valid(), "{label} {key_info:?}: {res:?}");
+            }
+        }
+    }
+
+    /// Regression (PR #58 review): an X509Data that holds child templates is
+    /// filled by the streaming path exactly as by the DOM fallback.
+    #[test]
+    fn sign_enveloped_xml_fills_x509_child_templates_on_both_paths() {
+        let ctx = rsa_cert_signing_context();
+        let key_info_of = |signed: &str| {
+            let start = signed.find("<ds:KeyInfo").expect("KeyInfo start");
+            let end = signed.find("</ds:KeyInfo>").expect("KeyInfo end");
+            signed[start..end].to_owned()
+        };
+        let text_of = |ki: &str, tag: &str| -> Option<String> {
+            let open = format!("<ds:{tag}>");
+            let start = ki.find(&open)? + open.len();
+            let end = start + ki[start..].find(&format!("</ds:{tag}>"))?;
+            Some(ki[start..end].trim().to_owned())
+        };
+
+        for key_info in [
+            "<ds:KeyInfo><ds:X509Data><ds:X509Certificate/></ds:X509Data></ds:KeyInfo>",
+            "<ds:KeyInfo><ds:X509Data><ds:X509SubjectName/><ds:X509IssuerSerial/><ds:X509SKI/><ds:X509Certificate/></ds:X509Data></ds:KeyInfo>",
+        ] {
+            let options = EnvelopedSignatureOptions::new(
+                None,
+                algorithm::RSA_SHA256,
+                algorithm::SHA256,
+                algorithm::EXC_C14N,
+                Some(key_info),
+            );
+            let streamed =
+                sign_enveloped_xml(&ctx, "<r><d/></r>", options.clone()).expect("stream");
+            let fallback =
+                sign_enveloped_xml(&ctx, "<!DOCTYPE r><r><d/></r>", options).expect("DOM fallback");
+
+            for (label, signed) in [("streaming", &streamed), ("DOM fallback", &fallback)] {
+                let ki = key_info_of(signed);
+                let cert = text_of(&ki, "X509Certificate");
+                assert!(
+                    cert.as_deref().is_some_and(|c| c.starts_with("MII")),
+                    "{label}: X509Certificate empty: {ki}"
+                );
+                if key_info.contains("X509SubjectName") {
+                    assert!(
+                        text_of(&ki, "X509SubjectName").is_some_and(|v| !v.is_empty()),
+                        "{label}: X509SubjectName empty: {ki}"
+                    );
+                    assert!(
+                        text_of(&ki, "X509IssuerName").is_some_and(|v| !v.is_empty())
+                            && text_of(&ki, "X509SerialNumber").is_some_and(|v| !v.is_empty()),
+                        "{label}: X509IssuerSerial empty: {ki}"
+                    );
+                }
+                let res = crate::verify::verify(&ctx, signed).expect("verify");
+                assert!(res.is_valid(), "{label}: {res:?}");
+            }
+            assert_eq!(
+                key_info_of(&streamed),
+                key_info_of(&fallback),
+                "both paths must emit the same KeyInfo"
+            );
+        }
     }
 }

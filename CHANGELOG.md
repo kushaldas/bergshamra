@@ -39,6 +39,11 @@
   signature was checked; it now costs about 50 ms. Documents that take the DOM
   path are still subject to quadratic attribute handling in the parser. See
   `docs/adr/0015-linear-namespace-declaration-check-in-streaming-c14n.md`.
+- The streaming canonicalizer's per-element ID de-duplication is hash-based
+  once an element carries more than a handful of ID attributes. An element
+  with many distinct namespaced ID attributes (`p1:Id`, `p2:Id`, ...)
+  previously cost quadratic comparisons in `verify()` before the signature was
+  checked. A value repeated on one element is still accepted.
 
 ### Changed
 
@@ -60,6 +65,18 @@
   placeholders in a caller-supplied `KeyInfo`. Previously only the DOM
   fallback did, so whether the output carried the public key depended on
   whether the payload was eligible for streaming.
+- The streaming path of `sign_enveloped_xml` and
+  `build_enveloped_signature_from_digest` also fill an `X509Data` that holds
+  child templates (`<ds:X509Certificate/>`, `<ds:X509SubjectName/>`,
+  `<ds:X509IssuerSerial/>`, `<ds:X509SKI/>`), as the DOM fallback does.
+  Previously only a childless `<ds:X509Data/>` was filled there, so the output
+  lacked the signing certificate.
+- The DOM fallback of `sign_enveloped_xml` fills KeyInfo placeholders only
+  inside the `Signature` it inserts. An empty `<ds:KeyValue/>`,
+  `<ds:X509Data/>`, `<dsig11:DEREncodedKeyValue/>` or `EncryptedKey` that is
+  part of the payload was previously filled after the payload had been
+  digested, which invalidated the returned signature. `sign` and `sign_owned`
+  on a caller-supplied template are unchanged.
 
 ## 0.12.2 [2026-12-03]
 
