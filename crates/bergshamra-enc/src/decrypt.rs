@@ -809,17 +809,20 @@ pub(crate) fn parse_concat_kdf_params(
 
 /// Parse PBKDF2 parameters from a KeyDerivationMethod element.
 ///
-/// `max_iterations` comes from [`EncContext`] and caps the XML-controlled
-/// `<IterationCount>` before any PBKDF2 work is started.
+/// `expected_key_len` is the key length in bytes that the algorithm consuming
+/// the derived key needs. `max_iterations` comes from [`EncContext`] and caps
+/// the XML-controlled `<IterationCount>` before any PBKDF2 work is started.
 ///
 /// # Errors
 ///
-/// Returns [`Error::XmlStructure`] when the XML requests zero iterations or a
-/// count above the configured policy maximum.
+/// Returns [`Error::MissingElement`] when `<KeyLength>` is absent, and
+/// [`Error::XmlStructure`] when the XML requests zero iterations, a count
+/// above the configured policy maximum, or a `<KeyLength>` that is not a
+/// number or differs from `expected_key_len` (XML Encryption 1.1 §5.4.2).
 pub(crate) fn parse_pbkdf2_params(
     doc: &Document<'_>,
     kd_method_id: NodeId,
-    default_key_len: usize,
+    expected_key_len: usize,
     max_iterations: u32,
 ) -> Result<bergshamra_crypto::kdf::Pbkdf2Params, Error> {
     let pbkdf2_params_id =
@@ -857,18 +860,24 @@ pub(crate) fn parse_pbkdf2_params(
         .map_err(|_| Error::XmlStructure("invalid IterationCount".into()))?;
     validate_pbkdf2_iteration_count(iteration_count, max_iterations)?;
 
-    // KeyLength (optional, defaults to encryption algorithm key length)
-    let key_length = if let Some(kl_id) = find_child_element(
+    // KeyLength
+    let key_length_id = find_child_element(
         doc,
         pbkdf2_params_id,
         ns::ENC11,
         ns::node::PBKDF2_KEY_LENGTH,
-    ) {
-        let kl_text = doc.text_content_deep(kl_id);
-        kl_text.trim().parse::<usize>().unwrap_or(default_key_len)
-    } else {
-        default_key_len
-    };
+    )
+    .ok_or_else(|| Error::MissingElement("KeyLength in PBKDF2-params".into()))?;
+    let key_length: usize = doc
+        .text_content_deep(key_length_id)
+        .trim()
+        .parse()
+        .map_err(|_| Error::XmlStructure("invalid KeyLength".into()))?;
+    if key_length != expected_key_len {
+        return Err(Error::XmlStructure(format!(
+            "PBKDF2 KeyLength {key_length} does not match expected key length {expected_key_len}"
+        )));
+    }
 
     // PRF (pseudo-random function)
     let prf_id = find_child_element(doc, pbkdf2_params_id, ns::ENC11, ns::node::PBKDF2_PRF)
@@ -1678,15 +1687,20 @@ fn map_kryptering_err(e: kryptering::Error) -> Error {
 mod tests {
     use super::*;
 
-    /// Build a minimal PBKDF2 `KeyDerivationMethod` with a caller-selected
-    /// iteration count.
+    /// Build a minimal PBKDF2 `KeyDerivationMethod` and parse it for a
+    /// 16-byte key.
     ///
-    /// Parser tests use this fixture to exercise the iteration policy without
-    /// running the full XML Encryption key-resolution flow.
-    fn parse_pbkdf2_params_for_iteration(
+    /// Parser tests use this fixture to exercise the iteration and key length
+    /// rules without running the full XML Encryption key-resolution flow.
+    /// `key_length` of `None` leaves the `KeyLength` element out.
+    fn parse_pbkdf2_params_for(
         iteration_count: &str,
+        key_length: Option<&str>,
         max_iterations: u32,
     ) -> Result<bergshamra_crypto::kdf::Pbkdf2Params, Error> {
+        let key_length_element = key_length
+            .map(|value| format!("<xenc11:KeyLength>{value}</xenc11:KeyLength>"))
+            .unwrap_or_default();
         let xml = format!(
             r#"<xenc11:KeyDerivationMethod
                     xmlns:xenc11="http://www.w3.org/2009/xmlenc11#"
@@ -1697,7 +1711,7 @@ mod tests {
                       <xenc11:Specified>AQIDBA==</xenc11:Specified>
                     </xenc11:Salt>
                     <xenc11:IterationCount>{iteration_count}</xenc11:IterationCount>
-                    <xenc11:KeyLength>16</xenc11:KeyLength>
+                    {key_length_element}
                     <xenc11:PRF Algorithm="{hmac_sha256}"/>
                   </xenc11:PBKDF2-params>
                 </xenc11:KeyDerivationMethod>"#,
@@ -1706,7 +1720,7 @@ mod tests {
         );
         let doc = uppsala::parse(&xml).unwrap();
         let root = doc.document_element().unwrap();
-        parse_pbkdf2_params(&doc, root, 32, max_iterations)
+        parse_pbkdf2_params(&doc, root, 16, max_iterations)
     }
 
     /// Build a minimal `DerivedKey` document that reaches the PBKDF2 branch in
@@ -1755,7 +1769,7 @@ mod tests {
     /// deployments can choose a policy limit without rejecting boundary values.
     #[test]
     fn parse_pbkdf2_params_accepts_iteration_at_policy_limit() {
-        let params = parse_pbkdf2_params_for_iteration("4096", 4096).unwrap();
+        let params = parse_pbkdf2_params_for("4096", Some("16"), 4096).unwrap();
 
         assert_eq!(params.iteration_count, 4096);
         assert_eq!(params.key_length, 16);
@@ -1767,7 +1781,7 @@ mod tests {
     /// work and keeps the parser behavior explicit.
     #[test]
     fn parse_pbkdf2_params_rejects_zero_iteration_count() {
-        let err = parse_pbkdf2_params_for_iteration("0", 4096).unwrap_err();
+        let err = parse_pbkdf2_params_for("0", Some("16"), 4096).unwrap_err();
 
         assert!(err
             .to_string()
@@ -1780,11 +1794,77 @@ mod tests {
     /// backend PBKDF2 computation can start.
     #[test]
     fn parse_pbkdf2_params_rejects_iteration_above_policy_limit() {
-        let err = parse_pbkdf2_params_for_iteration("4097", 4096).unwrap_err();
+        let err = parse_pbkdf2_params_for("4097", Some("16"), 4096).unwrap_err();
 
         assert!(err
             .to_string()
             .contains("PBKDF2 IterationCount 4097 exceeds configured maximum 4096"));
+    }
+
+    /// PBKDF2 `KeyLength` is mandatory and must equal the key length the
+    /// consuming algorithm needs, so the parser rejects any other value
+    /// before PBKDF2 runs.
+    ///
+    /// See XML Encryption 1.1 §5.4.2:
+    /// <https://www.w3.org/TR/xmlenc-core1/#sec-PBKDF2>
+    #[test]
+    fn parse_pbkdf2_params_rejects_key_length_other_than_expected() {
+        let cases = [
+            (
+                Some("32"),
+                "PBKDF2 KeyLength 32 does not match expected key length 16",
+            ),
+            (
+                Some("8"),
+                "PBKDF2 KeyLength 8 does not match expected key length 16",
+            ),
+            (Some("abc"), "invalid KeyLength"),
+            (None, "KeyLength in PBKDF2-params"),
+        ];
+
+        for (key_length, expected) in cases {
+            let err = parse_pbkdf2_params_for("1", key_length, 4096).unwrap_err();
+
+            assert!(
+                err.to_string().contains(expected),
+                "KeyLength {key_length:?}: {err}"
+            );
+        }
+    }
+
+    /// Regression for the `DerivedKey` decrypt path, which used to truncate
+    /// a longer PBKDF2 output to the cipher key and decrypt anyway.
+    ///
+    /// The input is the W3C interop vector with `KeyLength` 64 instead of 32
+    /// for aes256-cbc.
+    #[test]
+    fn decrypt_rejects_derived_key_pbkdf2_key_length_longer_than_cipher_key() {
+        let xml =
+            include_str!("../../../test-data/xmlenc11-interop-2012/dkey-example-PBKDF2-crypto.xml")
+                .replace(
+                    "<xenc11:KeyLength>32</xenc11:KeyLength>",
+                    "<xenc11:KeyLength>64</xenc11:KeyLength>",
+                );
+        let mut keys = bergshamra_keys::KeysManager::new();
+        keys.add_key(
+            bergshamra_keys::Key::new(
+                bergshamra_keys::KeyData::from_symmetric_bytes(
+                    kryptering::KeyAlgorithm::Hmac,
+                    include_bytes!("../../../test-data/xmlenc11-interop-2012/dkey-pbkdf2.bin"),
+                )
+                .unwrap(),
+                bergshamra_keys::KeyUsage::Any,
+            )
+            .with_name("dkey-pbkdf2"),
+        );
+
+        let err = decrypt_to_bytes(&EncContext::new(keys), &xml).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("PBKDF2 KeyLength 64 does not match expected key length 32"),
+            "{err}"
+        );
     }
 
     /// Regression for the XML Encryption `DerivedKey` decrypt path.
