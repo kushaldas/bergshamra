@@ -4515,27 +4515,32 @@ fn build_id_map(doc: &Document<'_>, attr_names: &[&str]) -> Result<HashMap<Strin
     const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
     let mut map = HashMap::new();
     let mut first_bytes = [false; 256];
+    let mut qual_attrs: Vec<(&str, &str)> = Vec::new();
     for &name in attr_names {
-        if let Some(&b) = name.as_bytes().first() {
+        if let Some((pfx, local)) = name.split_once(':') {
+            qual_attrs.push((pfx, local));
+        } else if let Some(&b) = name.as_bytes().first() {
             first_bytes[b as usize] = true;
         }
     }
     let mut dup_err: Option<String> = None;
     for id in doc.descendants(doc.root()) {
+        bergshamra_xml::document::validate_node_qnames(doc, id)?;
         if !doc.has_attributes(id) {
             continue;
         }
-        doc.for_each_attribute_full(id, |ns_uri, _prefix, local_name, val| {
+        doc.for_each_attribute_full(id, |ns_uri, prefix, local_name, val| {
             if dup_err.is_some() {
                 return;
             }
-            let is_id = match ns_uri {
-                None => {
+            let is_id = match (ns_uri, prefix) {
+                (None, None) => {
                     let b0 = local_name.as_bytes().first().copied().unwrap_or(0);
                     first_bytes[b0 as usize] && attr_names.contains(&local_name)
                 }
-                Some(XML_NS) => local_name == "id",
-                Some(_) => false,
+                (Some(XML_NS), _) if local_name == "id" => true,
+                (_, Some(p)) => !qual_attrs.is_empty() && qual_attrs.contains(&(p, local_name)),
+                _ => false,
             };
             if is_id && map.insert(val.to_owned(), id).is_some() {
                 dup_err = Some(val.to_owned());
@@ -6298,5 +6303,140 @@ mod tests {
         assert!(message.contains("512-bit RSA key") && message.contains("unsupported"));
         #[cfg(feature = "rustcrypto")]
         assert!(message.contains("RSA SPKI import failed"), "{message}");
+    }
+
+    #[test]
+    fn test_verify_rejects_malformed_xml_declaration_and_qname() {
+        let mut keys = bergshamra_keys::KeysManager::new();
+        keys.add_key(bergshamra_keys::Key::new(
+            bergshamra_keys::KeyData::from_symmetric_bytes(
+                kryptering::KeyAlgorithm::Hmac,
+                b"0123456789abcdef0123456789abcdef",
+            )
+            .unwrap(),
+            bergshamra_keys::KeyUsage::Any,
+        ));
+        let ctx = DsigContext::new(keys);
+        let xml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Root Id=\"r1\"><Data>hello</Data></Root>";
+        let options = crate::sign::EnvelopedSignatureOptions::new(
+            Some("r1"),
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            None,
+        );
+        let signed = crate::sign::sign_enveloped_xml(&ctx, xml, options).expect("sign");
+        assert!(
+            verify(&ctx, &signed).expect("verify valid").is_valid(),
+            "baseline signed document must verify"
+        );
+
+        // Replacing the XML declaration with malformed content must fail XML
+        // parsing rather than verifying via the streaming fast path.
+        let tampered_decl = signed.replacen(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<?xml garbage?>",
+            1,
+        );
+        let err = verify(&ctx, &tampered_decl)
+            .expect_err("malformed XML declaration must fail verification");
+        assert!(
+            matches!(err, Error::XmlParse(_)),
+            "expected XmlParse error, got: {err:?}"
+        );
+
+        let malformed_attr = signed.replacen("<Data>", r#"<Data xmlns:p="urn:p" p:1bad="v">"#, 1);
+        assert!(matches!(
+            verify(&ctx, &malformed_attr),
+            Err(Error::XmlParse(_))
+        ));
+
+        // Malformed namespace declaration prefix must also fail XML parsing
+        // rather than being accepted by the streaming scanner.
+        let bad_qname = signed.replacen("<Data>hello</Data>", r#"<Data xmlns:1bad="urn:p"/>"#, 1);
+        let err2 = verify(&ctx, &bad_qname).expect_err("malformed xmlns prefix must fail parsing");
+        assert!(
+            matches!(err2, Error::XmlParse(_)),
+            "expected XmlParse error, got: {err2:?}"
+        );
+    }
+
+    #[test]
+    fn test_build_id_map_and_verify_recognize_registered_qualified_wsu_id() {
+        let wsu_ns =
+            "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd";
+        let xml = format!(
+            r#"<soap:Body xmlns:soap="urn:soap" xmlns:wsu="{wsu_ns}" wsu:Id="body-1"><Child wsu:Id="child-1"/></soap:Body>"#
+        );
+        let doc = uppsala::parse(&xml).expect("parse");
+        let id_attrs = &["Id", "ID", "id", "AssertionID", "wsu:Id"];
+        let id_map = build_id_map(&doc, id_attrs).expect("unique wsu:Id values");
+        assert!(id_map.contains_key("body-1"), "root wsu:Id must be mapped");
+        assert!(
+            id_map.contains_key("child-1"),
+            "child wsu:Id must be mapped"
+        );
+
+        // Duplicate wsu:Id must be rejected by DOM build_id_map.
+        let dup_xml = format!(
+            r#"<soap:Body xmlns:soap="urn:soap" xmlns:wsu="{wsu_ns}" wsu:Id="dup"><Child wsu:Id="dup"/></soap:Body>"#
+        );
+        let dup_doc = uppsala::parse(&dup_xml).expect("parse");
+        let err = build_id_map(&dup_doc, id_attrs).expect_err("duplicate wsu:Id must fail");
+        assert!(
+            matches!(err, Error::XmlStructure(ref m) if m.contains("duplicate ID: dup")),
+            "unexpected error: {err:?}"
+        );
+
+        // End-to-end verify (streaming and DOM) must resolve wsu:Id and reject
+        // injected duplicate wsu:Id attributes.
+        let mut keys = bergshamra_keys::KeysManager::new();
+        keys.add_key(bergshamra_keys::Key::new(
+            bergshamra_keys::KeyData::from_symmetric_bytes(
+                kryptering::KeyAlgorithm::Hmac,
+                b"0123456789abcdef0123456789abcdef",
+            )
+            .unwrap(),
+            bergshamra_keys::KeyUsage::Any,
+        ));
+        let mut ctx = DsigContext::new(keys);
+        ctx.add_id_attr("wsu:Id");
+
+        let options = crate::sign::EnvelopedSignatureOptions::new(
+            Some("body-1"),
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            None,
+        );
+        let signed = crate::sign::sign_enveloped_xml(&ctx, &xml, options).expect("sign");
+        assert!(
+            verify(&ctx, &signed).expect("stream verify").is_valid(),
+            "streaming verify must resolve wsu:Id"
+        );
+        let signed_doc = uppsala::parse(&signed).expect("parse signed");
+        assert!(
+            verify_document(&ctx, &signed_doc)
+                .expect("DOM verify")
+                .is_valid(),
+            "DOM verify must resolve wsu:Id"
+        );
+
+        // Inject duplicate wsu:Id on child -> both streaming and DOM verify must fail.
+        let dup_signed = signed.replace(r#"wsu:Id="child-1""#, r#"wsu:Id="body-1""#);
+        let err_stream =
+            verify(&ctx, &dup_signed).expect_err("streaming verify must reject duplicate wsu:Id");
+        assert!(
+            matches!(err_stream, Error::XmlStructure(ref m) if m.contains("duplicate ID: body-1")),
+            "unexpected error: {err_stream:?}"
+        );
+        let dup_signed_doc = uppsala::parse(&dup_signed).expect("parse dup signed");
+        let err_dom = verify_document(&ctx, &dup_signed_doc)
+            .expect_err("DOM verify must reject duplicate wsu:Id");
+        assert!(
+            matches!(err_dom, Error::XmlStructure(ref m) if m.contains("duplicate ID: body-1")),
+            "unexpected error: {err_dom:?}"
+        );
     }
 }

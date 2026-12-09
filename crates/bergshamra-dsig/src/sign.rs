@@ -602,12 +602,18 @@ impl<'a> EnvelopedSignatureOptions<'a> {
 /// reference digest without parsing or touching the payload document.
 ///
 /// `root_ns_decls` carries the document element's own namespace declarations
-/// `(prefix, uri)` so inclusive C14N of `<ds:SignedInfo>` sees the exact same
-/// ancestor namespace scope as inside the full document.
+/// `(prefix, uri)`, and `root_xml_attrs` carries the document element's own
+/// `xml:*` attributes `(local_name, value)` (for example `("lang", "en")`) so
+/// inclusive C14N of `<ds:SignedInfo>` sees the exact same ancestor namespace
+/// and `xml:*` attribute context as inside the full document.
+///
+/// Callers providing custom KeyInfo must also check its IDs against payload IDs
+/// other than the supplied reference ID and the root XML attributes.
 pub fn build_enveloped_signature_from_digest(
     ctx: &DsigContext,
     digest_bytes: &[u8],
     root_ns_decls: &[(String, String)],
+    root_xml_attrs: &[(String, String)],
     options: EnvelopedSignatureOptions<'_>,
 ) -> Result<String, Error> {
     let sig_method = validate_signature_method(options.signature_method)?;
@@ -637,12 +643,18 @@ pub fn build_enveloped_signature_from_digest(
     use base64::Engine;
     let digest_b64 = base64::engine::general_purpose::STANDARD.encode(digest_bytes);
 
-    // Build wrapper document carrying the root element's namespaces + the
-    // <ds:Signature> with DigestValue already populated, so SignedInfo C14N
-    // runs on a ~1-2 KiB DOM instead of the entire payload document.
+    // Build wrapper document carrying the root element's namespaces and
+    // inherited xml:* attributes + the <ds:Signature> with DigestValue already
+    // populated, so SignedInfo C14N runs on a ~1-2 KiB DOM instead of the
+    // entire payload document.
     let mut wrapped = String::with_capacity(key_info.len() + 1024);
     wrapped.push_str("<_bwrap");
     for (pfx, uri) in root_ns_decls {
+        if !pfx.is_empty() && !bergshamra_xml::document::is_ncname(pfx) {
+            return Err(Error::XmlStructure(format!(
+                "invalid namespace prefix in root_ns_decls: {pfx}"
+            )));
+        }
         wrapped.push_str(" xmlns");
         if !pfx.is_empty() {
             wrapped.push(':');
@@ -650,6 +662,19 @@ pub fn build_enveloped_signature_from_digest(
         }
         wrapped.push_str("=\"");
         wrapped.push_str(&bergshamra_c14n::escape::escape_attr(uri));
+        wrapped.push('"');
+    }
+    for (name, val) in root_xml_attrs {
+        let local = name.strip_prefix("xml:").unwrap_or(name);
+        if !bergshamra_xml::document::is_ncname(local) {
+            return Err(Error::XmlStructure(format!(
+                "invalid xml:* attribute name in root_xml_attrs: {name}"
+            )));
+        }
+        wrapped.push_str(" xml:");
+        wrapped.push_str(local);
+        wrapped.push_str("=\"");
+        wrapped.push_str(&bergshamra_c14n::escape::escape_attr(val));
         wrapped.push('"');
     }
     wrapped.push_str(
@@ -701,9 +726,17 @@ pub fn build_enveloped_signature_from_digest(
 
     let mut sig_doc = uppsala::parse(&wrapped)
         .map_err(|e| Error::XmlParse(format!("generated signature template: {e}")))?;
+    let mut id_attrs: Vec<&str> = vec!["Id", "ID", "id", "AssertionID"];
+    id_attrs.extend(ctx.id_attrs.iter().map(String::as_str));
+    let ids = build_id_map(&sig_doc, &id_attrs)?;
     let wrap_root = sig_doc
         .document_element()
         .ok_or_else(|| Error::MissingElement("wrapper root".into()))?;
+    if let Some(id) = options.reference_id {
+        if ids.get(id).is_some_and(|&owner| owner != wrap_root) {
+            return Err(Error::XmlStructure(format!("duplicate ID: {id}")));
+        }
+    }
     let sig_node = find_child_element(&sig_doc, wrap_root, ns::DSIG, ns::node::SIGNATURE)
         .ok_or_else(|| Error::MissingElement("Signature".into()))?;
     let signed_info = find_child_element(&sig_doc, sig_node, ns::DSIG, ns::node::SIGNED_INFO)
@@ -800,49 +833,76 @@ pub fn sign_enveloped_xml(
         let mut id_attrs: Vec<&str> = vec!["Id", "ID", "id", "AssertionID"];
         id_attrs.extend(ctx.id_attrs.iter().map(String::as_str));
 
-        let stream_opts = bergshamra_c14n::stream::StreamOptions {
-            mode: c14n_mode,
-            inclusive_prefixes: &[],
-            // Both URI="" and bare URI="#id" strip comments before C14N.
-            emit_comments: false,
-            include_top_level_misc: options.reference_id.is_none(),
-            skip_range: None,
-            id_attrs: &id_attrs,
-            initial_ids: &[],
-            expected_root_id: options.reference_id,
-        };
-
-        let (digest_bytes, stream_res) = crate::digest_sink::compute_digest_streaming(
-            dig_method,
-            xml.len(),
-            |sink| bergshamra_c14n::stream::try_stream_canonicalize(xml, &stream_opts, sink),
-            |sink| bergshamra_c14n::stream::try_stream_canonicalize(xml, &stream_opts, sink),
-        )?;
-
-        if let Some(info) = stream_res {
-            if let Some(dup) = info.duplicate_id {
-                return Err(Error::XmlStructure(format!("duplicate ID: {dup}")));
+        // If custom KeyInfo XML is supplied, extract its IDs so the streaming
+        // duplicate-ID detector checks them against the payload. If KeyInfo
+        // cannot be parsed standalone (e.g. inherits prefixes from the payload
+        // root or is malformed) or already contains duplicate IDs, fall back
+        // to DOM signing so the full spliced document is parsed and checked.
+        let mut key_info_ids: Vec<String> = Vec::new();
+        let mut can_stream = true;
+        if let Some(ki_xml) = options.key_info_xml {
+            let mut ki_wrapped = String::with_capacity(ki_xml.len() + 72);
+            ki_wrapped.push_str("<_bwrap xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">");
+            ki_wrapped.push_str(ki_xml);
+            ki_wrapped.push_str("</_bwrap>");
+            match uppsala::parse(&ki_wrapped)
+                .ok()
+                .and_then(|ki_doc| build_id_map(&ki_doc, &id_attrs).ok())
+            {
+                Some(ki_map) => {
+                    key_info_ids.extend(ki_map.into_keys());
+                }
+                None => {
+                    can_stream = false;
+                }
             }
-            if info.root_is_self_closing {
-                return Err(Error::XmlStructure(
-                    "cannot envelope-sign a self-closing root element".into(),
-                ));
-            }
-            let root_id_ok = options.reference_id.is_none() || info.root_id_matched;
-            // Inclusive C14N of SignedInfo inherits xml:* attributes from root.
-            let signed_info_safe = c14n_mode.is_exclusive() || !info.root_has_xml_attrs;
-            if root_id_ok && signed_info_safe {
-                let sig_xml = build_enveloped_signature_from_digest(
-                    ctx,
-                    &digest_bytes,
-                    &info.root_ns_decls,
-                    options,
-                )?;
-                let mut out = String::with_capacity(xml.len() + sig_xml.len());
-                out.push_str(&xml[..info.root_start_tag_end]);
-                out.push_str(&sig_xml);
-                out.push_str(&xml[info.root_start_tag_end..]);
-                return Ok(out);
+        }
+
+        if can_stream {
+            let initial_ids: Vec<&str> = key_info_ids.iter().map(String::as_str).collect();
+            let stream_opts = bergshamra_c14n::stream::StreamOptions {
+                mode: c14n_mode,
+                inclusive_prefixes: &[],
+                // Both URI="" and bare URI="#id" strip comments before C14N.
+                emit_comments: false,
+                include_top_level_misc: options.reference_id.is_none(),
+                skip_range: None,
+                id_attrs: &id_attrs,
+                initial_ids: &initial_ids,
+                expected_root_id: options.reference_id,
+            };
+
+            let (digest_bytes, stream_res) = crate::digest_sink::compute_digest_streaming(
+                dig_method,
+                xml.len(),
+                |sink| bergshamra_c14n::stream::try_stream_canonicalize(xml, &stream_opts, sink),
+                |sink| bergshamra_c14n::stream::try_stream_canonicalize(xml, &stream_opts, sink),
+            )?;
+
+            if let Some(info) = stream_res {
+                if let Some(dup) = info.duplicate_id {
+                    return Err(Error::XmlStructure(format!("duplicate ID: {dup}")));
+                }
+                if info.root_is_self_closing {
+                    return Err(Error::XmlStructure(
+                        "cannot envelope-sign a self-closing root element".into(),
+                    ));
+                }
+                let root_id_ok = options.reference_id.is_none() || info.root_id_matched;
+                if root_id_ok {
+                    let sig_xml = build_enveloped_signature_from_digest(
+                        ctx,
+                        &digest_bytes,
+                        &info.root_ns_decls,
+                        &info.root_xml_attrs,
+                        options,
+                    )?;
+                    let mut out = String::with_capacity(xml.len() + sig_xml.len());
+                    out.push_str(&xml[..info.root_start_tag_end]);
+                    out.push_str(&sig_xml);
+                    out.push_str(&xml[info.root_start_tag_end..]);
+                    return Ok(out);
+                }
             }
         }
     }
@@ -1583,27 +1643,32 @@ fn build_id_map(doc: &Document<'_>, attr_names: &[&str]) -> Result<HashMap<Strin
     const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
     let mut map = HashMap::new();
     let mut first_bytes = [false; 256];
+    let mut qual_attrs: Vec<(&str, &str)> = Vec::new();
     for &name in attr_names {
-        if let Some(&b) = name.as_bytes().first() {
+        if let Some((pfx, local)) = name.split_once(':') {
+            qual_attrs.push((pfx, local));
+        } else if let Some(&b) = name.as_bytes().first() {
             first_bytes[b as usize] = true;
         }
     }
     let mut dup_err: Option<String> = None;
     for id in doc.descendants(doc.root()) {
+        bergshamra_xml::document::validate_node_qnames(doc, id)?;
         if !doc.has_attributes(id) {
             continue;
         }
-        doc.for_each_attribute_full(id, |ns_uri, _prefix, local_name, val| {
+        doc.for_each_attribute_full(id, |ns_uri, prefix, local_name, val| {
             if dup_err.is_some() {
                 return;
             }
-            let is_id = match ns_uri {
-                None => {
+            let is_id = match (ns_uri, prefix) {
+                (None, None) => {
                     let b0 = local_name.as_bytes().first().copied().unwrap_or(0);
                     first_bytes[b0 as usize] && attr_names.contains(&local_name)
                 }
-                Some(XML_NS) => local_name == "id",
-                Some(_) => false,
+                (Some(XML_NS), _) if local_name == "id" => true,
+                (_, Some(p)) => !qual_attrs.is_empty() && qual_attrs.contains(&(p, local_name)),
+                _ => false,
             };
             if is_id && map.insert(val.to_owned(), id).is_some() {
                 dup_err = Some(val.to_owned());
@@ -3365,6 +3430,198 @@ mod tests {
         assert!(
             result.is_valid(),
             "signed borrowed document must verify: {result:?}"
+        );
+    }
+
+    #[test]
+    fn build_enveloped_signature_from_digest_preserves_inherited_xml_attrs_inclusive() {
+        // Direct callers of build_enveloped_signature_from_digest using
+        // Inclusive C14N must reproduce ancestor xml:* attributes (like
+        // xml:lang="en") so SignedInfo canonicalizes identically when inserted
+        // under the root element.
+        let ctx = hmac_signing_context();
+        let xml = r#"<Root xmlns="urn:example" xml:lang="en" Id="r1"><Data>hello</Data></Root>"#;
+        let doc = uppsala::parse(xml).expect("valid XML");
+        let root = doc.document_element().unwrap();
+        let subset = NodeSet::tree_without_comments(root, &doc);
+        let c14n = bergshamra_c14n::canonicalize_doc(
+            &doc,
+            C14nMode::Inclusive,
+            Some(&subset),
+            &[] as &[&str],
+        )
+        .expect("c14n");
+        let digest = bergshamra_crypto::digest::digest(algorithm::SHA256, &c14n).expect("digest");
+
+        let options = EnvelopedSignatureOptions::new(
+            Some("r1"),
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::C14N,
+            None,
+        );
+        let sig_xml = build_enveloped_signature_from_digest(
+            &ctx,
+            &digest,
+            &[(String::new(), "urn:example".to_owned())],
+            &[("lang".to_owned(), "en".to_owned())],
+            options.clone(),
+        )
+        .expect("build signature fragment");
+
+        let insert_at = xml.find('>').unwrap() + 1;
+        let signed = format!("{}{}{}", &xml[..insert_at], sig_xml, &xml[insert_at..]);
+        let res = crate::verify::verify(&ctx, &signed).expect("verify");
+        assert!(
+            res.is_valid(),
+            "inclusive C14N fragment with inherited xml:lang must verify: {res:?}"
+        );
+
+        // sign_enveloped_xml must also sign and verify cleanly with Inclusive C14N + xml:lang.
+        let signed_via_stream = sign_enveloped_xml(&ctx, xml, options).expect("sign_enveloped_xml");
+        let res2 = crate::verify::verify(&ctx, &signed_via_stream).expect("verify streamed");
+        assert!(
+            res2.is_valid(),
+            "sign_enveloped_xml with Inclusive C14N + xml:lang must verify: {res2:?}"
+        );
+    }
+
+    #[test]
+    fn fragment_builder_checks_key_info_against_reference_id() {
+        let ctx = hmac_signing_context();
+        let options = EnvelopedSignatureOptions::new(
+            Some("payload"),
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::C14N,
+            Some(r#"<ds:KeyInfo Id="payload"/>"#),
+        );
+        let digest = [0; 32];
+        assert!(matches!(
+            build_enveloped_signature_from_digest(&ctx, &digest, &[], &[], options.clone()),
+            Err(Error::XmlStructure(msg)) if msg == "duplicate ID: payload"
+        ));
+        let attrs = [("id".to_owned(), "payload".to_owned())];
+        let distinct = EnvelopedSignatureOptions {
+            key_info_xml: Some(r#"<ds:KeyInfo Id="other"/>"#),
+            ..options
+        };
+        build_enveloped_signature_from_digest(&ctx, &digest, &[], &attrs, distinct)
+            .expect("the payload root may own the referenced xml:id");
+    }
+
+    #[test]
+    fn sign_enveloped_xml_rejects_duplicate_ids_in_custom_key_info() {
+        let mut ctx = hmac_signing_context();
+        ctx.add_id_attr("wsu:Id");
+
+        // 1. Custom KeyInfo ID collides with payload root ID.
+        let xml = r#"<Root Id="r"><Data>hello</Data></Root>"#;
+        let opts_collide = EnvelopedSignatureOptions::new(
+            Some("r"),
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            Some(r#"<ds:KeyInfo Id="r"/>"#),
+        );
+        let err = sign_enveloped_xml(&ctx, xml, opts_collide)
+            .expect_err("payload/KeyInfo duplicate ID must be rejected");
+        assert!(
+            matches!(err, Error::XmlStructure(ref m) if m.contains("duplicate ID: r")),
+            "expected duplicate ID error, got: {err:?}"
+        );
+
+        // 2. Duplicate IDs within custom KeyInfo itself.
+        let opts_internal_dup = EnvelopedSignatureOptions::new(
+            Some("r"),
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            Some(r#"<ds:KeyInfo Id="k"><ds:KeyName Id="k">name</ds:KeyName></ds:KeyInfo>"#),
+        );
+        let err2 = sign_enveloped_xml(&ctx, xml, opts_internal_dup)
+            .expect_err("duplicate IDs inside KeyInfo must be rejected");
+        assert!(
+            matches!(err2, Error::XmlStructure(ref m) if m.contains("duplicate ID: k")),
+            "expected duplicate ID error, got: {err2:?}"
+        );
+
+        // 3. Qualified ID in KeyInfo inheriting namespace prefix from payload root.
+        let wsu_xml = r#"<Root xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" wsu:Id="r"><Data>hello</Data></Root>"#;
+        let opts_wsu_collide = EnvelopedSignatureOptions::new(
+            Some("r"),
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            Some(r#"<ds:KeyInfo wsu:Id="r"/>"#),
+        );
+        let err3 = sign_enveloped_xml(&ctx, wsu_xml, opts_wsu_collide)
+            .expect_err("inherited-prefix wsu:Id collision in KeyInfo must be rejected");
+        assert!(
+            matches!(err3, Error::XmlStructure(ref m) if m.contains("duplicate ID: r")),
+            "expected duplicate ID error, got: {err3:?}"
+        );
+
+        // 4. Distinct custom KeyInfo ID succeeds and verifies cleanly.
+        let opts_ok = EnvelopedSignatureOptions::new(
+            Some("r"),
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            Some(r#"<ds:KeyInfo Id="ki-1"><ds:KeyName>my-key</ds:KeyName></ds:KeyInfo>"#),
+        );
+        let signed = sign_enveloped_xml(&ctx, xml, opts_ok).expect("distinct KeyInfo ID signs");
+        let res = crate::verify::verify(&ctx, &signed).expect("verify");
+        assert!(res.is_valid(), "distinct KeyInfo ID must verify: {res:?}");
+    }
+
+    #[test]
+    fn sign_enveloped_xml_rejects_malformed_xml_decl_and_qname() {
+        let ctx = hmac_signing_context();
+        let options = EnvelopedSignatureOptions::new(
+            None,
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            None,
+        );
+        for bad in [
+            "<?xml garbage?><Root><Data>hello</Data></Root>",
+            r#"<Root xmlns:p="urn:p"><p:1bad/></Root>"#,
+            r#"<Root xmlns:1bad="urn:p"><Data>hello</Data></Root>"#,
+        ] {
+            let err = sign_enveloped_xml(&ctx, bad, options.clone())
+                .expect_err("malformed XML must not be signed");
+            assert!(
+                matches!(err, Error::XmlParse(_)),
+                "expected XmlParse error for {bad}, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sign_enveloped_xml_supports_registered_qualified_wsu_id() {
+        let mut ctx = hmac_signing_context();
+        ctx.add_id_attr("wsu:Id");
+        let xml = r#"<soap:Body xmlns:soap="urn:soap" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" wsu:Id="body-1"><Data>hello</Data></soap:Body>"#;
+        let options = EnvelopedSignatureOptions::new(
+            Some("body-1"),
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            None,
+        );
+        let signed = sign_enveloped_xml(&ctx, xml, options.clone()).expect("sign wsu:Id");
+        let res = crate::verify::verify(&ctx, &signed).expect("verify wsu:Id");
+        assert!(res.is_valid(), "wsu:Id signature must verify: {res:?}");
+
+        // Duplicate wsu:Id in payload must be rejected during signing.
+        let dup_xml = r#"<soap:Body xmlns:soap="urn:soap" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" wsu:Id="body-1"><Data wsu:Id="body-1">hello</Data></soap:Body>"#;
+        let err = sign_enveloped_xml(&ctx, dup_xml, options)
+            .expect_err("duplicate wsu:Id must be rejected");
+        assert!(
+            matches!(err, Error::XmlStructure(ref m) if m.contains("duplicate ID: body-1")),
+            "expected duplicate ID error, got: {err:?}"
         );
     }
 }

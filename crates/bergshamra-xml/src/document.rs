@@ -6,6 +6,77 @@ use bergshamra_core::Error;
 use std::collections::HashMap;
 use uppsala::{Document, NodeId};
 
+/// XML 1.0 (fifth edition) NameStartChar and NameChar, excluding the colon.
+pub fn is_ncname(name: &str) -> bool {
+    fn start(c: char) -> bool {
+        matches!(c, 'A'..='Z' | '_' | 'a'..='z'
+            | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}' | '\u{F8}'..='\u{2FF}'
+            | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}'
+            | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}' | '\u{10000}'..='\u{EFFFF}')
+    }
+    fn continuation(c: char) -> bool {
+        start(c)
+            || matches!(c, '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
+    }
+    let mut chars = name.chars();
+    chars.next().is_some_and(start) && chars.all(continuation)
+}
+
+/// Reject malformed element and attribute names retained by the DOM parser.
+pub fn validate_node_qnames(doc: &Document<'_>, id: NodeId) -> Result<(), Error> {
+    let Some((_, prefix, local)) = doc.element_qname_parts(id) else {
+        return Ok(());
+    };
+    let mut invalid = None;
+    let mut check = |part| {
+        if invalid.is_none() && !is_ncname(part) {
+            invalid = Some(part);
+        }
+    };
+    if let Some(prefix) = prefix {
+        check(prefix);
+    }
+    check(local);
+    doc.for_each_attribute_full(id, |_, prefix, local, _| {
+        if let Some(prefix) = prefix {
+            check(prefix);
+        }
+        check(local);
+    });
+    doc.for_each_ns_decl(id, |prefix, _| {
+        if !prefix.is_empty() {
+            check(prefix);
+        }
+    });
+    match invalid {
+        Some(name) => Err(Error::XmlParse(format!("invalid XML NCName: {name:?}"))),
+        None => Ok(()),
+    }
+}
+
+/// Validate names before a canonicalization sink receives its first byte.
+pub fn validate_document_qnames(doc: &Document<'_>) -> Result<(), Error> {
+    if let Some((start, end)) = doc.compact_subtree_range(doc.root()) {
+        for index in start..end {
+            validate_node_qnames(doc, NodeId::new(index))?;
+        }
+    } else {
+        let mut stack = vec![doc.children_iter(doc.root())];
+        while let Some(children) = stack.last_mut() {
+            if let Some(id) = children.next() {
+                validate_node_qnames(doc, id)?;
+                if doc.first_child(id).is_some() {
+                    stack.push(doc.children_iter(id));
+                }
+            } else {
+                stack.pop();
+            }
+        }
+    }
+    Ok(())
+}
+
 /// An owned XML document.  Stores the text and pre-computed metadata.
 ///
 /// To work with the parsed tree, call [`XmlDocument::parse_doc`] which

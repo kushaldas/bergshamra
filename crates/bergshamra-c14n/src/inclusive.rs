@@ -16,6 +16,7 @@ use crate::render::{Attr, NsDecl};
 use crate::{escape, C14nSink};
 use bergshamra_core::Error;
 use bergshamra_xml::nodeset::NodeSet;
+use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use uppsala::{Document, NodeId, NodeKind};
@@ -91,6 +92,7 @@ pub fn canonicalize_with_options_to<W: C14nSink>(
     c14n11_mode: bool,
     output: &mut W,
 ) -> Result<(), Error> {
+    bergshamra_xml::document::validate_document_qnames(doc)?;
     if !c14n11_mode && !node_set.is_some_and(|ns| ns.has_ns_visible()) {
         return fast_inclusive_canonicalize_to(doc, with_comments, node_set, output);
     }
@@ -159,11 +161,19 @@ fn sort_inc_attrs(attrs: &mut [IncAttr<'_>]) {
     }
 }
 
+const PREFIX_MAP_THRESHOLD: usize = 16;
+
 struct IncPrefixTable<'a> {
     prefixes: Vec<&'a str>,
+    prefix_map: Option<FxHashMap<&'a str, usize>>,
     inscope: Vec<Option<&'a str>>,
     rendered: Vec<Option<&'a str>>,
     no_decl_mask: u64,
+    /// Active slots >= 64 that currently require an `xmlns` declaration.
+    pending_high: Vec<usize>,
+    /// For `slot >= 64`, `pending_high_pos[slot - 64]` is its index in
+    /// `pending_high`, or `u32::MAX` if not pending.
+    pending_high_pos: Vec<u32>,
     inscope_undo: Vec<(usize, Option<&'a str>)>,
     rendered_undo: Vec<(usize, Option<&'a str>)>,
 }
@@ -178,9 +188,12 @@ impl<'a> IncPrefixTable<'a> {
         rendered.push(None);
         Self {
             prefixes,
+            prefix_map: None,
             inscope,
             rendered,
             no_decl_mask: u64::MAX,
+            pending_high: Vec::new(),
+            pending_high_pos: Vec::new(),
             inscope_undo: Vec::with_capacity(64),
             rendered_undo: Vec::with_capacity(64),
         }
@@ -191,28 +204,44 @@ impl<'a> IncPrefixTable<'a> {
         if prefix.is_empty() {
             return 0;
         }
-        let p_bytes = prefix.as_bytes();
-        let p_len = p_bytes.len();
-        let p_first = p_bytes[0];
-        for (idx, &p) in self.prefixes.iter().enumerate().skip(1) {
-            let b = p.as_bytes();
-            if b.len() == p_len && b[0] == p_first && b == p_bytes {
+        if let Some(ref map) = self.prefix_map {
+            if let Some(&idx) = map.get(prefix) {
                 return idx;
+            }
+        } else {
+            let p_bytes = prefix.as_bytes();
+            let p_len = p_bytes.len();
+            let p_first = p_bytes[0];
+            for (idx, &p) in self.prefixes.iter().enumerate().skip(1) {
+                let b = p.as_bytes();
+                if b.len() == p_len && b[0] == p_first && b == p_bytes {
+                    return idx;
+                }
             }
         }
         let slot = self.prefixes.len();
         self.prefixes.push(prefix);
         self.inscope.push(None);
         self.rendered.push(None);
+        if slot >= 64 {
+            self.pending_high_pos.push(u32::MAX);
+        }
+        if let Some(ref mut map) = self.prefix_map {
+            map.insert(prefix, slot);
+        } else if self.prefixes.len() > PREFIX_MAP_THRESHOLD {
+            let mut map =
+                FxHashMap::with_capacity_and_hasher(self.prefixes.len() * 2, Default::default());
+            for (idx, &p) in self.prefixes.iter().enumerate().skip(1) {
+                map.insert(p, idx);
+            }
+            self.prefix_map = Some(map);
+        }
         self.update_mask_bit(slot);
         slot
     }
 
     #[inline(always)]
     fn update_mask_bit(&mut self, slot: usize) {
-        if slot >= 64 {
-            return;
-        }
         let no_decl = if self.prefixes[slot] == "xml" {
             true
         } else {
@@ -227,10 +256,29 @@ impl<'a> IncPrefixTable<'a> {
                 }
             }
         };
-        if no_decl {
-            self.no_decl_mask |= 1u64 << slot;
+        if slot < 64 {
+            if no_decl {
+                self.no_decl_mask |= 1u64 << slot;
+            } else {
+                self.no_decl_mask &= !(1u64 << slot);
+            }
         } else {
-            self.no_decl_mask &= !(1u64 << slot);
+            let hi = slot - 64;
+            let pos = self.pending_high_pos[hi];
+            if !no_decl {
+                if pos == u32::MAX {
+                    self.pending_high_pos[hi] = self.pending_high.len() as u32;
+                    self.pending_high.push(slot);
+                }
+            } else if pos != u32::MAX {
+                let idx = pos as usize;
+                self.pending_high.swap_remove(idx);
+                if idx < self.pending_high.len() {
+                    let moved_slot = self.pending_high[idx];
+                    self.pending_high_pos[moved_slot - 64] = idx as u32;
+                }
+                self.pending_high_pos[hi] = u32::MAX;
+            }
         }
     }
 
@@ -277,10 +325,10 @@ impl<'a> IncPrefixTable<'a> {
 
     #[inline]
     fn collect_needed_decls(&self, out: &mut Vec<(usize, &'a str, &'a str)>) {
-        let count = self.prefixes.len();
-        if count <= 64 && self.no_decl_mask == u64::MAX {
+        if self.no_decl_mask == u64::MAX && self.pending_high.is_empty() {
             return;
         }
+        let count = self.prefixes.len();
         let mut pending = !self.no_decl_mask;
         while pending != 0 {
             let slot = pending.trailing_zeros() as usize;
@@ -291,7 +339,7 @@ impl<'a> IncPrefixTable<'a> {
                 }
             }
         }
-        for slot in 64..count {
+        for &slot in &self.pending_high {
             if let Some(decl) = self.needed_decl_slow(slot) {
                 out.push((slot, decl.0, decl.1));
             }
@@ -551,7 +599,6 @@ impl<'a, 'doc> FastIncC14n<'a, 'doc> {
                 self.doc
                     .for_each_attribute_full(anc, |ns_uri, _prefix, local_name, value| {
                         if ns_uri == Some(XML_NS)
-                            && local_name != "id"
                             && !self
                                 .attrs_buf
                                 .iter()
@@ -1518,5 +1565,74 @@ mod tests {
             output,
             "<a><!-- comment0 --><!-- comment1 --><!-- comment2 --></a>"
         );
+    }
+
+    #[test]
+    fn c14n10_subset_inherits_ancestor_xml_id() {
+        // C14N 1.0 (unlike C14N 1.1) must inherit `xml:id` from omitted ancestors.
+        let doc = uppsala::parse(r#"<r xml:id="R"><c/></r>"#).unwrap();
+        let root = doc.document_element().unwrap();
+        let c = doc.first_child(root).unwrap();
+        let subset = NodeSet::tree_without_comments(c, &doc);
+        let fast = String::from_utf8(canonicalize(&doc, false, Some(&subset)).unwrap()).unwrap();
+        assert_eq!(fast, r#"<c xml:id="R"></c>"#);
+
+        // Verify parity with the generic C14nContext path.
+        let mut slow_buf = Vec::new();
+        let mut ctx = C14nContext {
+            doc: &doc,
+            with_comments: false,
+            node_set: Some(&subset),
+            c14n11_mode: false,
+        };
+        let mut inscope = BTreeMap::new();
+        ctx.process_node(doc.root(), &mut slow_buf, &mut inscope, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(fast, String::from_utf8(slow_buf).unwrap());
+
+        // Nearest ancestor wins, and element's own xml:id overrides ancestors.
+        let doc2 = uppsala::parse(r#"<r xml:id="R"><p xml:id="P"><c/></p></r>"#).unwrap();
+        let p = doc2.first_child(doc2.document_element().unwrap()).unwrap();
+        let c2 = doc2.first_child(p).unwrap();
+        let subset2 = NodeSet::tree_without_comments(c2, &doc2);
+        assert_eq!(
+            String::from_utf8(canonicalize(&doc2, false, Some(&subset2)).unwrap()).unwrap(),
+            r#"<c xml:id="P"></c>"#
+        );
+
+        let doc3 = uppsala::parse(r#"<r xml:id="R"><c xml:id="C"/></r>"#).unwrap();
+        let c3 = doc3.first_child(doc3.document_element().unwrap()).unwrap();
+        let subset3 = NodeSet::tree_without_comments(c3, &doc3);
+        assert_eq!(
+            String::from_utf8(canonicalize(&doc3, false, Some(&subset3)).unwrap()).unwrap(),
+            r#"<c xml:id="C"></c>"#
+        );
+    }
+
+    #[test]
+    fn inclusive_many_distinct_sibling_prefixes_beyond_64_slots() {
+        // Adversarial-scale smoke test: 1,500 sibling elements each declaring a
+        // unique prefix (exercising hash index promotion and sparse high-slot
+        // pending tracking beyond 64 slots).
+        let n = 1500;
+        let mut xml = String::with_capacity(n * 36 + 16);
+        xml.push_str("<r>");
+        for i in 0..n {
+            use std::fmt::Write;
+            let _ = write!(xml, r#"<p{i}:e xmlns:p{i}="urn:ns:{i}"/>"#);
+        }
+        xml.push_str("</r>");
+
+        let doc = uppsala::parse(&xml).unwrap();
+        let fast = String::from_utf8(canonicalize(&doc, false, None).unwrap()).unwrap();
+
+        let mut expected = String::with_capacity(n * 44 + 16);
+        expected.push_str("<r>");
+        for i in 0..n {
+            use std::fmt::Write;
+            let _ = write!(expected, r#"<p{i}:e xmlns:p{i}="urn:ns:{i}"></p{i}:e>"#);
+        }
+        expected.push_str("</r>");
+        assert_eq!(fast, expected);
     }
 }

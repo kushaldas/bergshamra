@@ -13,7 +13,7 @@
 use crate::{escape, C14nMode, C14nSink};
 use bergshamra_core::{ns, Error};
 use memchr::memchr;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::ops::Range;
 use uppsala::c14n::{simd_scan_c14n_attr_clean, simd_scan_c14n_text_clean};
@@ -63,6 +63,8 @@ pub struct StreamInfo {
     pub duplicate_id: Option<String>,
     /// Root element's own namespace declarations `(prefix, uri)`.
     pub root_ns_decls: Vec<(String, String)>,
+    /// Root element's own `xml:*` attributes `(local_name, value)`.
+    pub root_xml_attrs: Vec<(String, String)>,
     /// Whether the root element carried any `xml:*` attributes.
     pub root_has_xml_attrs: bool,
 }
@@ -198,16 +200,21 @@ fn format_ns_decl_bytes(prefix: &str, uri: &str) -> Vec<u8> {
     out
 }
 
+const STREAM_MAP_THRESHOLD: usize = 16;
+
 /// Interned namespace scope/rendered table for streaming C14N.
 ///
 /// Uses integer URI IDs (`0` = empty `""`, `u32::MAX` = none), a 64-byte
-/// direct-mapped prefix cache, and pre-formatted ` xmlns:pfx="escaped_uri"`
-/// byte buffers so Exclusive C14N emits declarations with a single memcpy and
-/// zero `Cow` clones or repeated escaping.
+/// direct-mapped prefix cache + lazy hash index, sparse pending tracking for
+/// slots >= 64, and pre-formatted ` xmlns:pfx="escaped_uri"` byte buffers so
+/// Exclusive C14N emits declarations with a single memcpy and zero `Cow`
+/// clones or repeated escaping.
 struct StreamNs<'a> {
-    prefixes: Vec<Cow<'a, str>>,
+    prefixes: Vec<&'a str>,
+    prefix_map: Option<FxHashMap<&'a str, usize>>,
     /// Interned URIs (`uris[0] == ""`).
     uris: Vec<Cow<'a, str>>,
+    uri_map: Option<FxHashMap<Cow<'a, str>, u32>>,
     /// Per-prefix current in-scope URI id (`URI_NONE` if unbound).
     inscope: Vec<u32>,
     /// Per-prefix pre-formatted ` xmlns:pfx="escaped_uri"` for current `inscope`.
@@ -215,6 +222,14 @@ struct StreamNs<'a> {
     /// Per-prefix currently rendered URI id (`URI_NONE` if never rendered).
     rendered: Vec<u32>,
     no_decl_mask: u64,
+    /// Active slots >= 64 that currently require an `xmlns` declaration.
+    pending_high: Vec<usize>,
+    /// For `slot >= 64`, `pending_high_pos[slot - 64]` is its index in
+    /// `pending_high`, or `u32::MAX` if not pending.
+    pending_high_pos: Vec<u32>,
+    /// Generation-tagged deduplication markers for `ns_decl_slots` per element.
+    decl_seen_epoch: Vec<u32>,
+    decl_epoch: u32,
     lookup_cache: [u8; 64],
     inscope_undo: Vec<(usize, u32, Option<Vec<u8>>)>,
     rendered_undo: Vec<(usize, u32)>,
@@ -223,7 +238,7 @@ struct StreamNs<'a> {
 impl<'a> StreamNs<'a> {
     fn new() -> Self {
         let mut prefixes = Vec::with_capacity(32);
-        prefixes.push(Cow::Borrowed(""));
+        prefixes.push("");
         let mut uris = Vec::with_capacity(32);
         uris.push(Cow::Borrowed("")); // URI_EMPTY = 0
         let mut inscope = Vec::with_capacity(32);
@@ -232,17 +247,43 @@ impl<'a> StreamNs<'a> {
         inscope_decl.push(None);
         let mut rendered = Vec::with_capacity(32);
         rendered.push(URI_NONE);
+        let mut decl_seen_epoch = Vec::with_capacity(32);
+        decl_seen_epoch.push(0);
         Self {
             prefixes,
+            prefix_map: None,
             uris,
+            uri_map: None,
             inscope,
             inscope_decl,
             rendered,
             no_decl_mask: u64::MAX,
+            pending_high: Vec::new(),
+            pending_high_pos: Vec::new(),
+            decl_seen_epoch,
+            decl_epoch: 0,
             lookup_cache: [0xFF; 64],
             inscope_undo: Vec::with_capacity(64),
             rendered_undo: Vec::with_capacity(64),
         }
+    }
+
+    #[inline(always)]
+    fn begin_element_decls(&mut self) {
+        self.decl_epoch = self.decl_epoch.wrapping_add(1);
+        if self.decl_epoch == 0 {
+            self.decl_seen_epoch.fill(0);
+            self.decl_epoch = 1;
+        }
+    }
+
+    #[inline(always)]
+    fn mark_decl_seen(&mut self, slot: usize) -> bool {
+        if self.decl_seen_epoch[slot] == self.decl_epoch {
+            return false;
+        }
+        self.decl_seen_epoch[slot] = self.decl_epoch;
+        true
     }
 
     #[inline(always)]
@@ -256,9 +297,12 @@ impl<'a> StreamNs<'a> {
         if cached < self.prefixes.len() && self.prefixes[cached].as_bytes() == pb {
             return Some(cached);
         }
+        if let Some(ref map) = self.prefix_map {
+            return map.get(prefix).copied();
+        }
         let plen = pb.len();
         let p0 = pb[0];
-        for (i, p) in self.prefixes.iter().enumerate().skip(1) {
+        for (i, &p) in self.prefixes.iter().enumerate().skip(1) {
             let b = p.as_bytes();
             if b.len() == plen && b[0] == p0 && b == pb {
                 return Some(i);
@@ -273,15 +317,29 @@ impl<'a> StreamNs<'a> {
             return slot;
         }
         let slot = self.prefixes.len();
-        self.prefixes.push(Cow::Borrowed(prefix));
+        self.prefixes.push(prefix);
         self.inscope.push(URI_NONE);
         self.inscope_decl.push(None);
         self.rendered.push(URI_NONE);
+        self.decl_seen_epoch.push(0);
+        if slot >= 64 {
+            self.pending_high_pos.push(u32::MAX);
+        }
         if slot < 255 && !prefix.is_empty() {
             let h = prefix_hash(prefix.as_bytes());
             if self.lookup_cache[h] == 0xFF {
                 self.lookup_cache[h] = slot as u8;
             }
+        }
+        if let Some(ref mut map) = self.prefix_map {
+            map.insert(prefix, slot);
+        } else if self.prefixes.len() > STREAM_MAP_THRESHOLD {
+            let mut map =
+                FxHashMap::with_capacity_and_hasher(self.prefixes.len() * 2, Default::default());
+            for (i, &p) in self.prefixes.iter().enumerate().skip(1) {
+                map.insert(p, i);
+            }
+            self.prefix_map = Some(map);
         }
         self.update_mask_bit(slot);
         slot
@@ -292,23 +350,39 @@ impl<'a> StreamNs<'a> {
         if uri.is_empty() {
             return URI_EMPTY;
         }
-        let ub = uri.as_bytes();
-        for (i, existing) in self.uris.iter().enumerate().skip(1) {
-            if existing.as_bytes() == ub {
-                return i as u32;
+        if let Some(ref map) = self.uri_map {
+            if let Some(&id) = map.get(uri.as_ref()) {
+                return id;
+            }
+        } else {
+            let ub = uri.as_bytes();
+            for (i, existing) in self.uris.iter().enumerate().skip(1) {
+                if existing.as_bytes() == ub {
+                    return i as u32;
+                }
             }
         }
         let id = self.uris.len() as u32;
-        self.uris.push(uri);
+        if let Some(ref mut map) = self.uri_map {
+            map.insert(uri.clone(), id);
+            self.uris.push(uri);
+        } else {
+            self.uris.push(uri);
+            if self.uris.len() > STREAM_MAP_THRESHOLD {
+                let mut map =
+                    FxHashMap::with_capacity_and_hasher(self.uris.len() * 2, Default::default());
+                for (i, existing) in self.uris.iter().enumerate().skip(1) {
+                    map.insert(existing.clone(), i as u32);
+                }
+                self.uri_map = Some(map);
+            }
+        }
         id
     }
 
     #[inline(always)]
     fn update_mask_bit(&mut self, slot: usize) {
-        if slot >= 64 {
-            return;
-        }
-        let no_decl = if self.prefixes[slot].as_ref() == "xml" {
+        let no_decl = if self.prefixes[slot] == "xml" {
             true
         } else {
             let ins = self.inscope[slot];
@@ -321,10 +395,29 @@ impl<'a> StreamNs<'a> {
                 true
             }
         };
-        if no_decl {
-            self.no_decl_mask |= 1u64 << slot;
+        if slot < 64 {
+            if no_decl {
+                self.no_decl_mask |= 1u64 << slot;
+            } else {
+                self.no_decl_mask &= !(1u64 << slot);
+            }
         } else {
-            self.no_decl_mask &= !(1u64 << slot);
+            let hi = slot - 64;
+            let pos = self.pending_high_pos[hi];
+            if !no_decl {
+                if pos == u32::MAX {
+                    self.pending_high_pos[hi] = self.pending_high.len() as u32;
+                    self.pending_high.push(slot);
+                }
+            } else if pos != u32::MAX {
+                let idx = pos as usize;
+                self.pending_high.swap_remove(idx);
+                if idx < self.pending_high.len() {
+                    let moved_slot = self.pending_high[idx];
+                    self.pending_high_pos[moved_slot - 64] = idx as u32;
+                }
+                self.pending_high_pos[hi] = u32::MAX;
+            }
         }
     }
 
@@ -380,7 +473,7 @@ impl<'a> StreamNs<'a> {
         if slot < 64 && (self.no_decl_mask & (1u64 << slot)) != 0 {
             return None;
         }
-        if self.prefixes[slot].as_ref() == "xml" {
+        if self.prefixes[slot] == "xml" {
             return None;
         }
         let ins = self.inscope[slot];
@@ -407,11 +500,17 @@ impl<'a> StreamNs<'a> {
     fn clone_snapshot(&self) -> Self {
         Self {
             prefixes: self.prefixes.clone(),
+            prefix_map: self.prefix_map.clone(),
             uris: self.uris.clone(),
+            uri_map: self.uri_map.clone(),
             inscope: self.inscope.clone(),
             inscope_decl: self.inscope_decl.clone(),
             rendered: self.rendered.clone(),
             no_decl_mask: self.no_decl_mask,
+            pending_high: self.pending_high.clone(),
+            pending_high_pos: self.pending_high_pos.clone(),
+            decl_seen_epoch: vec![0; self.prefixes.len()],
+            decl_epoch: 0,
             lookup_cache: self.lookup_cache,
             inscope_undo: Vec::with_capacity(16),
             rendered_undo: Vec::with_capacity(16),
@@ -433,10 +532,10 @@ fn is_xml_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-/// Fast check for ASCII XML NameStartChar (falls back on non-ASCII).
+/// Fast check for ASCII XML NCNameStartChar (falls back on non-ASCII).
 #[inline(always)]
-fn is_ascii_name_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b':'
+fn is_ascii_ncname_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
 }
 
 /// Check if an attribute value needs normalization or escaping.
@@ -511,7 +610,7 @@ fn parse_ascii_qname<'a>(
         return None;
     }
     let first = bytes[pos];
-    if !is_ascii_name_start(first) || first == b':' {
+    if !is_ascii_ncname_start(first) {
         return None;
     }
     let mut i = pos + 1;
@@ -531,11 +630,116 @@ fn parse_ascii_qname<'a>(
         }
     }
     if let Some(c) = colon {
-        if c + 1 == i - pos {
+        let local_start = pos + c + 1;
+        if local_start >= i || !is_ascii_ncname_start(bytes[local_start]) {
             return None;
         }
     }
     Some((&xml[pos..i], colon, i))
+}
+
+/// Validate the body of an XML declaration between `<?xml` and `?>` per
+/// XML 1.0 §2.8 (`VersionInfo EncodingDecl? SDDecl? S?`).
+/// Returns `false` on any malformed or unexpected construct so the caller
+/// falls back to `uppsala::parse`.
+fn validate_xml_decl(body: &[u8]) -> bool {
+    fn parse_quoted(bytes: &[u8], pos: usize) -> Option<(&[u8], usize)> {
+        let quote = *bytes.get(pos)?;
+        if quote != b'"' && quote != b'\'' {
+            return None;
+        }
+        let rest = &bytes[pos + 1..];
+        let rel_end = memchr(quote, rest)?;
+        Some((&rest[..rel_end], pos + 1 + rel_end + 1))
+    }
+
+    fn parse_eq(bytes: &[u8], pos: usize) -> Option<usize> {
+        let p = skip_ws(bytes, pos);
+        if bytes.get(p) != Some(&b'=') {
+            return None;
+        }
+        Some(skip_ws(bytes, p + 1))
+    }
+
+    if body.is_empty() || !is_xml_ws(body[0]) {
+        return false;
+    }
+    let mut p = skip_ws(body, 0);
+
+    // Required: version = "1.0" | "1.1"
+    if !body[p..].starts_with(b"version") {
+        return false;
+    }
+    let Some(vp) = parse_eq(body, p + 7) else {
+        return false;
+    };
+    let Some((ver, next_p)) = parse_quoted(body, vp) else {
+        return false;
+    };
+    if ver != b"1.0" && ver != b"1.1" {
+        return false;
+    }
+    p = next_p;
+
+    let has_ws_after_ver = p < body.len() && is_xml_ws(body[p]);
+    p = skip_ws(body, p);
+
+    // Optional: encoding = EncName
+    if body[p..].starts_with(b"encoding") {
+        if !has_ws_after_ver {
+            return false;
+        }
+        let Some(ep) = parse_eq(body, p + 8) else {
+            return false;
+        };
+        let Some((enc, next_p)) = parse_quoted(body, ep) else {
+            return false;
+        };
+        if enc.is_empty()
+            || !enc[0].is_ascii_alphabetic()
+            || !enc[1..]
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return false;
+        }
+        p = next_p;
+
+        let has_ws_after_enc = p < body.len() && is_xml_ws(body[p]);
+        p = skip_ws(body, p);
+        if body[p..].starts_with(b"standalone") {
+            if !has_ws_after_enc {
+                return false;
+            }
+            let Some(sp) = parse_eq(body, p + 10) else {
+                return false;
+            };
+            let Some((sa, next_p)) = parse_quoted(body, sp) else {
+                return false;
+            };
+            if sa != b"yes" && sa != b"no" {
+                return false;
+            }
+            p = next_p;
+        }
+    } else if body[p..].starts_with(b"standalone") {
+        if !has_ws_after_ver {
+            return false;
+        }
+        let Some(sp) = parse_eq(body, p + 10) else {
+            return false;
+        };
+        let Some((sa, next_p)) = parse_quoted(body, sp) else {
+            return false;
+        };
+        if sa != b"yes" && sa != b"no" {
+            return false;
+        }
+        p = next_p;
+    }
+
+    p = skip_ws(body, p);
+    p == body.len()
 }
 
 /// Decode a single XML entity / numeric character reference `&...;` starting at
@@ -916,10 +1120,20 @@ pub fn inspect_enveloped_signature(xml: &str, id_attrs: &[&str]) -> Option<Envel
         if bytes[pos..].starts_with(b"<?") {
             let end = find_pi_end(bytes, pos + 2)?;
             let target_start = pos + 2;
-            let (target, _, _) = parse_ascii_qname(xml, bytes, target_start)?;
+            let (target, target_colon, after_target) = parse_ascii_qname(xml, bytes, target_start)?;
             if target.eq_ignore_ascii_case("xml") {
+                if pos != start_pos
+                    || target != "xml"
+                    || !validate_xml_decl(&bytes[after_target..end])
+                {
+                    return None;
+                }
                 // XML declaration is not a DOM node in uppsala
             } else {
+                if target_colon.is_some() || (after_target < end && !is_xml_ws(bytes[after_target]))
+                {
+                    return None;
+                }
                 next_node_index += 1;
             }
             pos = end + 2;
@@ -976,9 +1190,11 @@ pub fn inspect_enveloped_signature(xml: &str, id_attrs: &[&str]) -> Option<Envel
                 root_ns_decls.push((local.to_owned(), val_str.to_owned()));
             } else if pfx == "xml" {
                 root_has_xml_attrs = true;
-                if local == "id" {
+                if local == "id" || id_attrs.contains(&attr_name) {
                     root_ids.push(val_str.to_owned());
                 }
+            } else if id_attrs.contains(&attr_name) {
+                root_ids.push(val_str.to_owned());
             }
         } else if id_attrs.contains(&attr_name) {
             root_ids.push(val_str.to_owned());
@@ -1010,6 +1226,13 @@ pub fn inspect_enveloped_signature(xml: &str, id_attrs: &[&str]) -> Option<Envel
         }
         if bytes[cur..].starts_with(b"<?") {
             let end = find_pi_end(bytes, cur + 2)?;
+            let (target, target_colon, after_target) = parse_ascii_qname(xml, bytes, cur + 2)?;
+            if target.eq_ignore_ascii_case("xml")
+                || target_colon.is_some()
+                || (after_target < end && !is_xml_ws(bytes[after_target]))
+            {
+                return None;
+            }
             next_node_index += 1;
             cur = end + 2;
             continue;
@@ -1270,6 +1493,7 @@ struct SegmentCfg<'a> {
     skip_start: usize,
     skip_end: usize,
     track_ids: bool,
+    has_qual_id_attrs: bool,
     id_attrs: &'a [&'a str],
     id_first_bytes: &'a [bool; 256],
 }
@@ -1300,6 +1524,7 @@ fn run_stream_segment<'a, W: C14nSink>(
     let skip_start = cfg.skip_start;
     let skip_end = cfg.skip_end;
     let track_ids = cfg.track_ids;
+    let has_qual_id_attrs = cfg.has_qual_id_attrs;
     let id_attrs = cfg.id_attrs;
     let id_first_bytes = cfg.id_first_bytes;
 
@@ -1434,10 +1659,14 @@ fn run_stream_segment<'a, W: C14nSink>(
             let Some(end) = find_pi_end(bytes, pos + 2) else {
                 return SegmentExit::Fallback;
             };
-            let Some((target, _, after_target)) = parse_ascii_qname(xml, bytes, pos + 2) else {
+            let Some((target, target_colon, after_target)) = parse_ascii_qname(xml, bytes, pos + 2)
+            else {
                 return SegmentExit::Fallback;
             };
-            if target.eq_ignore_ascii_case("xml") {
+            if target.eq_ignore_ascii_case("xml")
+                || target_colon.is_some()
+                || (after_target < end && !is_xml_ws(bytes[after_target]))
+            {
                 return SegmentExit::Fallback;
             }
             let data_start = skip_ws(bytes, after_target);
@@ -1497,7 +1726,7 @@ fn run_stream_segment<'a, W: C14nSink>(
                     && (elem_slot == usize::MAX
                         || (elem_slot < 64 && (ns.no_decl_mask & (1u64 << elem_slot)) != 0))
             } else {
-                ns.prefixes.len() <= 64 && ns.no_decl_mask == u64::MAX
+                ns.no_decl_mask == u64::MAX && ns.pending_high.is_empty()
             };
 
             if fast_no_decl {
@@ -1678,8 +1907,10 @@ fn run_stream_segment<'a, W: C14nSink>(
                     None => {
                         id_first_bytes[local.as_bytes()[0] as usize] && id_attrs.contains(&local)
                     }
-                    Some("xml") => local == "id",
-                    _ => false,
+                    Some("xml") => {
+                        local == "id" || (has_qual_id_attrs && id_attrs.contains(&aname))
+                    }
+                    Some(_) => has_qual_id_attrs && id_attrs.contains(&aname),
                 };
                 if is_id {
                     let val_str = vref.as_str(&scratch);
@@ -1802,10 +2033,15 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
         }
     }
 
-    let track_ids = !opts.id_attrs.is_empty();
+    let track_ids = !opts.id_attrs.is_empty()
+        || opts.expected_root_id.is_some()
+        || !opts.initial_ids.is_empty();
     let mut id_first_bytes = [false; 256];
+    let mut has_qual_id_attrs = false;
     for &name in opts.id_attrs {
-        if let Some(&b) = name.as_bytes().first() {
+        if name.contains(':') {
+            has_qual_id_attrs = true;
+        } else if let Some(&b) = name.as_bytes().first() {
             id_first_bytes[b as usize] = true;
         }
     }
@@ -1827,15 +2063,22 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
             let Some(end) = find_pi_end(bytes, pos + 2) else {
                 return Ok(None);
             };
-            let Some((target, _, after_target)) = parse_ascii_qname(xml, bytes, pos + 2) else {
+            let Some((target, target_colon, after_target)) = parse_ascii_qname(xml, bytes, pos + 2)
+            else {
                 return Ok(None);
             };
             if target.eq_ignore_ascii_case("xml") {
-                if pos != start_pos || target != "xml" {
+                if pos != start_pos
+                    || target != "xml"
+                    || !validate_xml_decl(&bytes[after_target..end])
+                {
                     return Ok(None);
                 }
                 pos = end + 2;
                 continue;
+            }
+            if target_colon.is_some() || (after_target < end && !is_xml_ws(bytes[after_target])) {
+                return Ok(None);
             }
             if opts.include_top_level_misc {
                 let data_start = skip_ws(bytes, after_target);
@@ -1886,6 +2129,7 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
     let root_rendered_mark = ns.rendered_undo.len();
     let mut root_id_matched = false;
     let mut root_ns_decls: Vec<(String, String)> = Vec::new();
+    let mut root_xml_attrs: Vec<(String, String)> = Vec::new();
     let mut root_has_xml_attrs = false;
     let mut root_is_self_closing = false;
 
@@ -1993,6 +2237,7 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
                 let local = &aname[c + 1..];
                 if apfx == "xml" {
                     root_has_xml_attrs = true;
+                    root_xml_attrs.push((local.to_owned(), vref.as_str(&scratch).to_owned()));
                     (Some(usize::MAX), Some("xml"), local)
                 } else {
                     let Some(slot) = ns.lookup(apfx) else {
@@ -2011,8 +2256,10 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
                 None => {
                     id_first_bytes[local.as_bytes()[0] as usize] && opts.id_attrs.contains(&local)
                 }
-                Some("xml") => local == "id",
-                _ => false,
+                Some("xml") => {
+                    local == "id" || (has_qual_id_attrs && opts.id_attrs.contains(&aname))
+                }
+                Some(_) => has_qual_id_attrs && opts.id_attrs.contains(&aname),
             };
             if is_id {
                 let val_str = vref.as_str(&scratch);
@@ -2079,6 +2326,7 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
             skip_start,
             skip_end,
             track_ids,
+            has_qual_id_attrs,
             id_attrs: opts.id_attrs,
             id_first_bytes: &id_first_bytes,
         };
@@ -2268,10 +2516,14 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
             let Some(end) = find_pi_end(bytes, pos + 2) else {
                 return Ok(None);
             };
-            let Some((target, _, after_target)) = parse_ascii_qname(xml, bytes, pos + 2) else {
+            let Some((target, target_colon, after_target)) = parse_ascii_qname(xml, bytes, pos + 2)
+            else {
                 return Ok(None);
             };
-            if target.eq_ignore_ascii_case("xml") {
+            if target.eq_ignore_ascii_case("xml")
+                || target_colon.is_some()
+                || (after_target < end && !is_xml_ws(bytes[after_target]))
+            {
                 return Ok(None);
             }
             if opts.include_top_level_misc {
@@ -2298,6 +2550,7 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
         root_id_matched,
         duplicate_id,
         root_ns_decls,
+        root_xml_attrs,
         root_has_xml_attrs,
     }))
 }
@@ -2361,16 +2614,19 @@ fn emit_start_tag_decls<'a, W: C14nSink>(
     ns_decl_slots.clear();
 
     if is_exclusive {
+        ns.begin_element_decls();
         if elem_slot != usize::MAX {
             if let Some(is_non_empty) = ns.needed_decl_slot(elem_slot) {
-                ns_decl_slots.push((elem_slot, is_non_empty));
+                if ns.mark_decl_seen(elem_slot) {
+                    ns_decl_slots.push((elem_slot, is_non_empty));
+                }
             }
         }
         for a in attrs {
             if let Some(slot) = a.ns_slot {
                 if slot != usize::MAX {
                     if let Some(is_non_empty) = ns.needed_decl_slot(slot) {
-                        if !ns_decl_slots.iter().any(|&(s, _)| s == slot) {
+                        if ns.mark_decl_seen(slot) {
                             ns_decl_slots.push((slot, is_non_empty));
                         }
                     }
@@ -2380,35 +2636,33 @@ fn emit_start_tag_decls<'a, W: C14nSink>(
         for &p in incl {
             if let Some(slot) = ns.lookup(p) {
                 if let Some(is_non_empty) = ns.needed_decl_slot(slot) {
-                    if !ns_decl_slots.iter().any(|&(s, _)| s == slot) {
+                    if ns.mark_decl_seen(slot) {
                         ns_decl_slots.push((slot, is_non_empty));
                     }
                 }
             }
         }
-    } else {
+    } else if ns.no_decl_mask != u64::MAX || !ns.pending_high.is_empty() {
         let count = ns.prefixes.len();
-        if count > 64 || ns.no_decl_mask != u64::MAX {
-            let mut pending = !ns.no_decl_mask;
-            while pending != 0 {
-                let slot = pending.trailing_zeros() as usize;
-                pending &= pending - 1;
-                if slot < count {
-                    if let Some(is_non_empty) = ns.needed_decl_slot(slot) {
-                        ns_decl_slots.push((slot, is_non_empty));
-                    }
-                }
-            }
-            for slot in 64..count {
+        let mut pending = !ns.no_decl_mask;
+        while pending != 0 {
+            let slot = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            if slot < count {
                 if let Some(is_non_empty) = ns.needed_decl_slot(slot) {
                     ns_decl_slots.push((slot, is_non_empty));
                 }
             }
         }
+        for &slot in &ns.pending_high {
+            if let Some(is_non_empty) = ns.needed_decl_slot(slot) {
+                ns_decl_slots.push((slot, is_non_empty));
+            }
+        }
     }
 
     if ns_decl_slots.len() > 1 {
-        ns_decl_slots.sort_unstable_by(|a, b| ns.prefixes[a.0].cmp(&ns.prefixes[b.0]));
+        ns_decl_slots.sort_unstable_by(|a, b| ns.prefixes[a.0].cmp(ns.prefixes[b.0]));
     }
 
     // Emit `<qname`
@@ -2663,5 +2917,171 @@ mod tests {
         let expected = canonicalize_doc(&doc, C14nMode::Exclusive, None, &[] as &[&str]).unwrap();
         let via_api = crate::canonicalize(&xml, C14nMode::Exclusive, None, &[] as &[&str]).unwrap();
         assert_eq!(via_api, expected);
+    }
+
+    #[test]
+    fn stream_rejects_malformed_qname_local_starts() {
+        let fallback_cases = [
+            r#"<r xmlns:p="urn:p"><p:1bad/></r>"#,
+            r#"<r xmlns:p="urn:p"><p:-bad/></r>"#,
+            r#"<r xmlns:p="urn:p"><p:.bad/></r>"#,
+            r#"<r xmlns:p="urn:p"><a p:1bad="v"/></r>"#,
+            r#"<r xmlns:1bad="urn:p"/>"#,
+            r#"<r xmlns:-bad="urn:p"/>"#,
+        ];
+        for xml in fallback_cases {
+            let mut out = Vec::new();
+            let opts = StreamOptions {
+                mode: C14nMode::Exclusive,
+                inclusive_prefixes: &[],
+                emit_comments: false,
+                include_top_level_misc: true,
+                skip_range: None,
+                id_attrs: &[],
+                initial_ids: &[],
+                expected_root_id: None,
+            };
+            assert!(
+                try_stream_canonicalize(xml, &opts, &mut out)
+                    .unwrap()
+                    .is_none(),
+                "streaming scanner must fall back to DOM on malformed QName: {xml}"
+            );
+            for mode in [
+                C14nMode::Inclusive,
+                C14nMode::Inclusive11,
+                C14nMode::Exclusive,
+            ] {
+                assert!(
+                    matches!(
+                        crate::canonicalize(xml, mode, None, &[] as &[&str]),
+                        Err(Error::XmlParse(_))
+                    ),
+                    "public canonicalization must reject invalid QName in {xml}"
+                );
+            }
+        }
+        let unicode = r#"<r xmlns:π="urn:p"><π:名 π:é="ok"/></r>"#;
+        assert!(crate::canonicalize(unicode, C14nMode::Exclusive, None, &[] as &[&str]).is_ok());
+    }
+
+    #[test]
+    fn stream_rejects_malformed_xml_declarations_and_accepts_valid_ones() {
+        let malformed = [
+            "<?xml garbage?><r/>",
+            "<?xml?><r/>",
+            "<?xml version=\"2.0\"?><r/>",
+            "<?xml version=\"1.0\"encoding=\"UTF-8\"?><r/>",
+            "<?xml version=\"1.0\" standalone=\"maybe\"?><r/>",
+            "<?xml version=\"1.0\" encoding=\"1bad\"?><r/>",
+            "<?xml version=\"1.0\" extra=\"x\"?><r/>",
+            " <?xml version=\"1.0\"?><r/>",
+            "<?XML version=\"1.0\"?><r/>",
+            "<?pi!nodelim?><r/>",
+            "<?a:b data?><r/>",
+        ];
+        let signed_root = r#"<r xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:Signature><ds:SignedInfo/></ds:Signature></r>"#;
+        let valid = format!("<?xml version='1.0'?>{signed_root}");
+        assert!(inspect_enveloped_signature(&valid, &["Id"]).is_some());
+        for xml in malformed {
+            let mut out = Vec::new();
+            let opts = StreamOptions {
+                mode: C14nMode::Exclusive,
+                inclusive_prefixes: &[],
+                emit_comments: false,
+                include_top_level_misc: true,
+                skip_range: None,
+                id_attrs: &[],
+                initial_ids: &[],
+                expected_root_id: None,
+            };
+            assert!(
+                try_stream_canonicalize(xml, &opts, &mut out)
+                    .unwrap()
+                    .is_none(),
+                "streaming scanner must reject malformed prolog: {xml}"
+            );
+            assert!(
+                inspect_enveloped_signature(&xml.replace("<r/>", signed_root), &["Id"]).is_none(),
+                "inspect_enveloped_signature must reject malformed prolog: {xml}"
+            );
+            if !xml.starts_with("<?a:b") {
+                assert!(
+                    crate::canonicalize(xml, C14nMode::Exclusive, None, &[] as &[&str]).is_err(),
+                    "canonicalize must fail on malformed XML: {xml}"
+                );
+            }
+        }
+
+        let valid = [
+            "<?xml version=\"1.0\"?><r/>",
+            "<?xml version='1.0' encoding='UTF-8' standalone='no'?><r/>",
+            "<?xml version=\"1.1\" standalone=\"yes\" ?><r/>",
+        ];
+        for xml in valid {
+            assert_stream_matches_dom(xml, C14nMode::Exclusive, &[]);
+            assert_stream_matches_dom(xml, C14nMode::Inclusive, &[]);
+        }
+    }
+
+    #[test]
+    fn stream_recognizes_registered_qualified_id_attrs() {
+        let xml = r#"<soap:Body xmlns:soap="urn:soap" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" wsu:Id="body-1"><ds:Signature><ds:SignedInfo/><ds:SignatureValue/></ds:Signature><item wsu:Id="item-1"/></soap:Body>"#;
+        let id_attrs = &["Id", "ID", "id", "AssertionID", "wsu:Id"];
+
+        let sig_info = inspect_enveloped_signature(xml, id_attrs).expect("should inspect sig");
+        assert_eq!(sig_info.root_ids, vec!["body-1"]);
+
+        let mut out = Vec::new();
+        let opts = StreamOptions {
+            mode: C14nMode::Exclusive,
+            inclusive_prefixes: &[],
+            emit_comments: false,
+            include_top_level_misc: false,
+            skip_range: Some(sig_info.sig_range),
+            id_attrs,
+            initial_ids: &[],
+            expected_root_id: Some("body-1"),
+        };
+        let info = try_stream_canonicalize(xml, &opts, &mut out)
+            .unwrap()
+            .unwrap();
+        assert!(info.root_id_matched);
+        assert!(info.duplicate_id.is_none());
+
+        // Duplicate wsu:Id across root and child must be detected.
+        let dup_xml = xml.replace(r#"wsu:Id="item-1""#, r#"wsu:Id="body-1""#);
+        let mut out2 = Vec::new();
+        let opts2 = StreamOptions {
+            skip_range: None,
+            ..opts
+        };
+        let dup_info = try_stream_canonicalize(&dup_xml, &opts2, &mut out2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dup_info.duplicate_id.as_deref(), Some("body-1"));
+
+        // Cross-attribute duplicate between wsu:Id and unqualified Id must be detected.
+        let cross_dup_xml = xml.replace(r#"wsu:Id="item-1""#, r#"Id="body-1""#);
+        let mut out3 = Vec::new();
+        let cross_info = try_stream_canonicalize(&cross_dup_xml, &opts2, &mut out3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cross_info.duplicate_id.as_deref(), Some("body-1"));
+    }
+
+    #[test]
+    fn stream_many_distinct_sibling_prefixes_beyond_64_slots() {
+        let n = 1500;
+        let mut xml = String::with_capacity(n * 36 + 16);
+        xml.push_str("<r>");
+        for i in 0..n {
+            use std::fmt::Write;
+            let _ = write!(xml, r#"<p{i}:e xmlns:p{i}="urn:ns:{i}"/>"#);
+        }
+        xml.push_str("</r>");
+
+        assert_stream_matches_dom(&xml, C14nMode::Inclusive, &[]);
+        assert_stream_matches_dom(&xml, C14nMode::Exclusive, &[]);
     }
 }

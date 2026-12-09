@@ -338,6 +338,28 @@ mod tests {
 
     const XML: &str = r#"<Root xmlns="urn:x"><A><B>text</B></A><C>more</C></Root>"#;
 
+    #[test]
+    fn invalid_dom_name_is_rejected_before_writing() {
+        let compact = uppsala::parse(r#"<r xmlns:p="urn:p"><p:1bad/></r>"#).unwrap();
+        let mut mutable = Document::new();
+        let root = mutable.create_element(uppsala::QName::local("r"));
+        let child = mutable.create_element(uppsala::QName::local("1bad"));
+        mutable.append_child(mutable.root(), root);
+        mutable.append_child(root, child);
+        for doc in [&compact, &mutable] {
+            for mode in [
+                C14nMode::Inclusive,
+                C14nMode::Inclusive11,
+                C14nMode::Exclusive,
+            ] {
+                let mut sink = RecordingSink::default();
+                let result = canonicalize_doc_to::<&str, _>(doc, mode, None, &[], &mut sink);
+                assert!(matches!(result, Err(Error::XmlParse(_))));
+                assert!(sink.bytes.is_empty());
+            }
+        }
+    }
+
     fn canonicalize_recording(node_set: Option<&NodeSet>) -> RecordingSink {
         let doc = uppsala::parse(XML).expect("fixture must parse");
         let mut sink = RecordingSink::default();

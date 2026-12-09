@@ -16,6 +16,7 @@ use crate::render::{Attr, NsDecl};
 use crate::{escape, C14nSink};
 use bergshamra_core::Error;
 use bergshamra_xml::nodeset::NodeSet;
+use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use uppsala::{Document, NodeId, NodeKind};
@@ -62,6 +63,7 @@ pub fn canonicalize_to<S: AsRef<str>, W: C14nSink>(
     inclusive_prefixes: &[S],
     output: &mut W,
 ) -> Result<(), Error> {
+    bergshamra_xml::document::validate_document_qnames(doc)?;
     if !node_set.is_some_and(|ns| ns.has_ns_visible()) {
         return fast_canonicalize_to(doc, with_comments, node_set, inclusive_prefixes, output);
     }
@@ -138,17 +140,25 @@ fn sort_attrs(attrs: &mut [BorrowedAttr<'_>]) {
     }
 }
 
+const PREFIX_MAP_THRESHOLD: usize = 16;
+
 /// Flat-table incremental namespace scope and rendered state for zero-allocation
 /// Exclusive C14N.
 struct PrefixTable<'a> {
     /// Interned prefixes; slot 0 is always `""` (the default namespace).
     prefixes: Vec<&'a str>,
+    /// Lazily populated hash index once `prefixes.len() > PREFIX_MAP_THRESHOLD`.
+    prefix_map: Option<FxHashMap<&'a str, usize>>,
     /// Current in-scope namespace URI per slot (`None` = unbound / undeclared).
     inscope: Vec<Option<&'a str>>,
     /// Nearest visible ancestor's rendered URI per slot (`Some("")` after `xmlns=""`).
     rendered: Vec<Option<&'a str>>,
     /// Bit `slot` (for `slot < 64`) is 1 iff using `slot` requires NO `xmlns` declaration.
     no_decl_mask: u64,
+    /// Generation-tagged deduplication markers for `ns_decls_buf` per element.
+    decl_seen_epoch: Vec<u32>,
+    /// Current element epoch for `decl_seen_epoch`.
+    decl_epoch: u32,
     /// Reusable undo log for `inscope`.
     inscope_undo: Vec<(usize, Option<&'a str>)>,
     /// Reusable undo log for `rendered`.
@@ -163,20 +173,46 @@ impl<'a> PrefixTable<'a> {
         inscope.push(None);
         let mut rendered = Vec::with_capacity(32);
         rendered.push(None);
+        let mut decl_seen_epoch = Vec::with_capacity(32);
+        decl_seen_epoch.push(0);
         Self {
             prefixes,
+            prefix_map: None,
             inscope,
             rendered,
             no_decl_mask: u64::MAX,
+            decl_seen_epoch,
+            decl_epoch: 0,
             inscope_undo: Vec::with_capacity(64),
             rendered_undo: Vec::with_capacity(64),
         }
     }
 
     #[inline(always)]
+    fn begin_element_decls(&mut self) {
+        self.decl_epoch = self.decl_epoch.wrapping_add(1);
+        if self.decl_epoch == 0 {
+            self.decl_seen_epoch.fill(0);
+            self.decl_epoch = 1;
+        }
+    }
+
+    #[inline(always)]
+    fn mark_decl_seen(&mut self, slot: usize) -> bool {
+        if self.decl_seen_epoch[slot] == self.decl_epoch {
+            return false;
+        }
+        self.decl_seen_epoch[slot] = self.decl_epoch;
+        true
+    }
+
+    #[inline(always)]
     fn lookup(&self, prefix: &str) -> Option<usize> {
         if prefix.is_empty() {
             return Some(0);
+        }
+        if let Some(ref map) = self.prefix_map {
+            return map.get(prefix).copied();
         }
         let p_bytes = prefix.as_bytes();
         let p_len = p_bytes.len();
@@ -199,6 +235,17 @@ impl<'a> PrefixTable<'a> {
         self.prefixes.push(prefix);
         self.inscope.push(None);
         self.rendered.push(None);
+        self.decl_seen_epoch.push(0);
+        if let Some(ref mut map) = self.prefix_map {
+            map.insert(prefix, slot);
+        } else if self.prefixes.len() > PREFIX_MAP_THRESHOLD {
+            let mut map =
+                FxHashMap::with_capacity_and_hasher(self.prefixes.len() * 2, Default::default());
+            for (idx, &p) in self.prefixes.iter().enumerate().skip(1) {
+                map.insert(p, idx);
+            }
+            self.prefix_map = Some(map);
+        }
         self.update_mask_bit(slot);
         slot
     }
@@ -345,7 +392,7 @@ impl<'a, 'doc, 'p> FastExcC14n<'a, 'doc, 'p> {
             return;
         };
         if let Some((pfx, uri)) = self.ns.needed_decl(slot) {
-            if !self.ns_decls_buf.iter().any(|&(s, _, _)| s == slot) {
+            if self.ns.mark_decl_seen(slot) {
                 self.ns_decls_buf.push((slot, pfx, uri));
             }
         }
@@ -437,6 +484,7 @@ impl<'a, 'doc, 'p> FastExcC14n<'a, 'doc, 'p> {
         let elem_pfx_str = elem_prefix.unwrap_or("");
 
         self.ns_decls_buf.clear();
+        self.ns.begin_element_decls();
         self.attrs_buf.clear();
 
         // 1. Element's own prefix
@@ -1229,5 +1277,33 @@ mod tests {
         let expected =
             r#"<r xmlns="urn:root"><plain xmlns=""><child></child></plain><again></again></r>"#;
         assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn exclusive_many_distinct_sibling_prefixes() {
+        // Adversarial-scale smoke test: 1,500 sibling elements each declaring a
+        // unique prefix (exercising PrefixTable hash index promotion and O(1)
+        // per-element decl deduplication).
+        let n = 1500;
+        let mut xml = String::with_capacity(n * 36 + 16);
+        xml.push_str("<r>");
+        for i in 0..n {
+            use std::fmt::Write;
+            let _ = write!(xml, r#"<p{i}:e xmlns:p{i}="urn:ns:{i}"/>"#);
+        }
+        xml.push_str("</r>");
+
+        let doc = uppsala::parse(&xml).unwrap();
+        let fast =
+            String::from_utf8(canonicalize(&doc, false, None, &[] as &[&str]).unwrap()).unwrap();
+
+        let mut expected = String::with_capacity(n * 44 + 16);
+        expected.push_str("<r>");
+        for i in 0..n {
+            use std::fmt::Write;
+            let _ = write!(expected, r#"<p{i}:e xmlns:p{i}="urn:ns:{i}"></p{i}:e>"#);
+        }
+        expected.push_str("</r>");
+        assert_eq!(fast, expected);
     }
 }
