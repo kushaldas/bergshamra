@@ -1161,6 +1161,12 @@ pub fn try_load_pq_public_key(_spki_der: &[u8]) -> Option<Key> {
 mod tests {
     use super::*;
 
+    fn random_x25519_secret() -> x25519_dalek::StaticSecret {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("OS randomness for X25519 test key");
+        x25519_dalek::StaticSecret::from(bytes)
+    }
+
     /// RSA 0.10 stores integers at limb precision; CryptoBinary must strip
     /// that padding, especially for the usual three-byte exponent 65537.
     #[test]
@@ -1184,6 +1190,42 @@ mod tests {
             .expect("base64 modulus");
         assert_eq!(modulus.len(), 256);
         assert_ne!(modulus[0], 0);
+    }
+
+    #[test]
+    fn test_dsa_pkcs8_and_spki_roundtrip_into_provider() {
+        let fixture_dir = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test-data/keys/dsa"
+        ));
+        let private_pem = std::fs::read(fixture_dir.join("dsa-2048-key.p8-pem"))
+            .expect("read encrypted DSA PKCS#8 fixture");
+        let public_der =
+            std::fs::read(fixture_dir.join("dsa-2048-pubkey.der")).expect("read DSA SPKI fixture");
+
+        let private = load_pem_auto(&private_pem, Some("secret123")).expect("load DSA PKCS#8");
+        assert_eq!(private.data.algorithm(), kryptering::KeyAlgorithm::Dsa);
+        assert!(private.has_private_key());
+        assert!(private
+            .software_key()
+            .expect("import DSA private key into provider")
+            .is_some());
+
+        let public = load_spki_der(&public_der).expect("load DSA SPKI");
+        assert_eq!(public.data.algorithm(), kryptering::KeyAlgorithm::Dsa);
+        assert!(!public.has_private_key());
+        assert!(public
+            .software_key()
+            .expect("import DSA public key into provider")
+            .is_some());
+
+        let xml = public
+            .data
+            .to_key_value_xml("")
+            .expect("serialize DSA KeyValue");
+        for element in ["DSAKeyValue", "<P>", "<Q>", "<G>", "<Y>"] {
+            assert!(xml.contains(element), "missing {element} in {xml}");
+        }
     }
 
     #[test]
@@ -1478,7 +1520,7 @@ mod tests {
     #[test]
     fn test_load_x25519_private_raw() {
         // Generate a random X25519 key and load it
-        let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
+        let secret = random_x25519_secret();
         let expected_public = x25519_dalek::PublicKey::from(&secret);
 
         let key = load_x25519_private_raw(secret.as_bytes()).expect("load X25519 private");
@@ -1496,7 +1538,7 @@ mod tests {
 
     #[test]
     fn test_load_x25519_public_raw() {
-        let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
+        let secret = random_x25519_secret();
         let public = x25519_dalek::PublicKey::from(&secret);
 
         let key = load_x25519_public_raw(public.as_bytes()).expect("load X25519 public");
@@ -1527,7 +1569,7 @@ mod tests {
     #[test]
     fn test_x25519_key_value_xml() {
         // Verify to_key_value_xml produces correct ECKeyValue with X25519 NamedCurve
-        let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
+        let secret = random_x25519_secret();
         let key = load_x25519_private_raw(secret.as_bytes()).expect("load X25519 private");
         let xml = key
             .data
@@ -1554,7 +1596,7 @@ mod tests {
         let mut mgr = KeysManager::new();
         assert!(mgr.find_x25519().is_none());
 
-        let secret = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
+        let secret = random_x25519_secret();
         let key = load_x25519_private_raw(secret.as_bytes()).expect("load X25519 private");
         mgr.add_key(key);
 

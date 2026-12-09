@@ -11,14 +11,14 @@ enc_expected := "--- TOTAL OK: 700; OK (percent): 99; TOTAL FAILED: 0; TOTAL SKI
 
 # Build
 build:
-    cargo build
+    cargo build --features cli
 
 build-release:
-    cargo build --release
+    cargo build --release --features cli
 
 # Unit tests
 test:
-    cargo test
+    cargo test --features cli
 
 test-crate crate:
     cargo test -p {{crate}}

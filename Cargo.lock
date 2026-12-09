@@ -230,7 +230,6 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "kryptering",
- "rand 0.10.4",
  "rsa",
  "x25519-dalek",
 ]
@@ -283,6 +282,7 @@ dependencies = [
  "dsa",
  "ecdsa",
  "ed25519-dalek",
+ "getrandom 0.4.4",
  "kryptering",
  "ml-dsa",
  "num-bigint-dig",
@@ -293,7 +293,6 @@ dependencies = [
  "pem-rfc7468 1.0.0",
  "pkcs1",
  "pkcs8",
- "rand 0.10.4",
  "rsa",
  "slh-dsa",
  "spki 0.7.3",
@@ -463,17 +462,6 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
-
-[[package]]
-name = "chacha20"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
-dependencies = [
- "cfg-if",
- "cpufeatures",
- "rand_core 0.10.1",
-]
 
 [[package]]
 name = "ciborium"
@@ -1448,7 +1436,7 @@ dependencies = [
  "num-iter",
  "num-traits",
  "once_cell",
- "rand 0.9.5",
+ "rand",
  "serde",
  "smallvec",
 ]
@@ -1781,17 +1769,6 @@ checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
 dependencies = [
  "rand_chacha",
  "rand_core 0.9.5",
-]
-
-[[package]]
-name = "rand"
-version = "0.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
-dependencies = [
- "chacha20",
- "getrandom 0.4.4",
- "rand_core 0.10.1",
 ]
 
 [[package]]

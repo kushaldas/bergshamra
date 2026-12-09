@@ -1,19 +1,29 @@
 # Dependency ecosystem status
 
-Last reviewed: 2026-12-08. The workspace continues to require Rust 1.88.
+Last reviewed: 2026-12-09. The workspace continues to require Rust 1.88.
+
+## CLI isolation and dev-dependency cleanup (2026-12-09)
+
+- `clap` is now optional behind the `bergshamra/cli` feature, and both the
+  `bergshamra` binary and the `dsig_debug` CLI integration test declare
+  `required-features = ["cli"]`. Default library builds no longer resolve or
+  compile Clap; CLI builds pass `--features cli`.
+- Test-only X25519 key generation in `bergshamra-crypto` and `bergshamra-keys`
+  now uses `getrandom` directly instead of `rand`. Removing the direct `rand`
+  dev-dependency dropped `rand 0.10.4` and `chacha20 0.10.2` from `Cargo.lock`.
 
 ## Updates applied
 
 | Direct dependency | Previous version | Updated version | Notes |
 | --- | --- | --- | --- |
 | `uppsala` | `0.12.1` | `0.12.2` | Published crates.io release |
-| `kryptering` | `0.7.1` | `0.8.1` | Published crates.io release (removed local `path` override) |
-| `tsp-ltv` | `0.7.0` | `0.7.1` | Published crates.io release (removed local `path` override) |
-| `dsa` | `0.6.3` | `0.7.0` | Enabled `hazmat` feature to match `kryptering 0.8.1`; uses `pkcs8 0.11` and `crypto-bigint` trimmed encoding |
+| `kryptering` | `0.7.1` | `0.8.2` | Published crates.io release (removed local `path` override) |
+| `tsp-ltv` | `0.7.0` | `0.7.2` | Published crates.io release (removed local `path` override; adopts `base64 0.23`) |
+| `dsa` | `0.6.3` | `0.7.0` | Enabled `hazmat` feature to match `kryptering 0.8`; uses `pkcs8 0.11` and `crypto-bigint` trimmed encoding |
 | `pkcs8` | `0.10.2` | `0.11.0` | Unified PKCS#8 across RSA, EC, DSA, Ed25519, PQ, and encrypted PEM (`pkcs5 0.8`); removed `pkcs8-pq` alias |
 | `slh-dsa` | `0.2.0-rc.5` | `0.2.0` | Stable release |
 | `const-oid-pq` | `0.10.2` | `0.10.3` | Latest `const-oid` 0.10 patch |
-| `rand` | `0.8.8` | `0.10.4` | Dev-dependency only |
+| `rand` | `0.8.8` | *(removed)* | Replaced test-only X25519 generation with `getrandom` directly |
 
 Also removed unused `signature` (`2.2.0`) from `bergshamra-keys` and unused
 historical primitive declarations (`sha1`, `sha2`, `sha3`, `md-5`, `ripemd`,
@@ -71,10 +81,9 @@ Updating `serde_json` (`1.0.154 -> 1.0.157`) resolved three advisories:
 - [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html)
 - [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html)
 
-`cargo audit --deny warnings --json` passes with zero vulnerabilities, zero
-warnings, empty ignore list, and 271 resolved packages against RustSec
-advisory-db commit `35cac1c5054654c38bccc4e77818412dd03f1f3d` (2026-12-08;
-1,629 advisories).
+`cargo audit --deny warnings` passes with zero vulnerabilities, zero
+warnings, empty ignore list, and 268 resolved packages against the RustSec
+advisory database (2026-12-09; 1,630 advisories).
 
 ## Retained / ecosystem-blocked versions
 
@@ -85,17 +94,16 @@ upstream coupling or MSRV:
 
 | Crate | Locked | Latest | Blocker / reason retained |
 | --- | --- | --- | --- |
-| `x509-cert` | `0.2.5` | `0.3.1` | Blocked by `tsp-ltv 0.7.1`, which pins `x509-cert = "0.2"` and exchanges `Certificate` / `CertificateList` types directly with `bergshamra-keys` |
-| `der` | `0.7.10` | `0.8.3` | Blocked by `tsp-ltv 0.7.1` (`der = "0.7"`) and `x509-cert 0.2` |
-| `spki` | `0.7.3` | `0.8.1` | Blocked by `tsp-ltv 0.7.1` (`spki = "0.7"`) and `x509-cert 0.2` |
+| `x509-cert` | `0.2.5` | `0.3.1` | Blocked by `tsp-ltv 0.7.2`, which pins `x509-cert = "0.2"` and exchanges `Certificate` / `CertificateList` types directly with `bergshamra-keys` |
+| `der` | `0.7.10` | `0.8.3` | Blocked by `tsp-ltv 0.7.2` (`der = "0.7"`) and `x509-cert 0.2` |
+| `spki` | `0.7.3` | `0.8.1` | Blocked by `tsp-ltv 0.7.2` (`spki = "0.7"`) and `x509-cert 0.2` |
 | `aes` (transitive) | `0.9.2` | `0.9.4` | `aes 0.9.4` requires Rust 1.89; held at `0.9.2` by `resolver = "3"` to preserve workspace Rust 1.88 MSRV |
 
 Expected transitive duplicates remaining in `Cargo.lock`:
 
-- `base64 0.22.1` (`tsp-ltv 0.7.1`) alongside `base64 0.23.1`
-- `const-oid 0.9.6`, `der 0.7.10`, `pem-rfc7468 0.7.0`, `spki 0.7.3` (`tsp-ltv 0.7.1` / `x509-cert 0.2.5` / `cms 0.2.3`) alongside `const-oid 0.10.3`, `der 0.8.3`, `pem-rfc7468 1.0.0`, `spki 0.8.1`
-- `rand 0.9.5` / `rand_core 0.9.5` (`num-bigint-dig 0.9.1`) alongside `rand 0.10.4` / `rand_core 0.10.1`
-- `sha3 0.11.0` (`kryptering 0.8.1`) alongside `sha3 0.12.0` (`ml-kem 0.3.4`)
+- `const-oid 0.9.6`, `der 0.7.10`, `pem-rfc7468 0.7.0`, `spki 0.7.3` (`tsp-ltv 0.7.2` / `x509-cert 0.2.5` / `cms 0.2.3`) alongside `const-oid 0.10.3`, `der 0.8.3`, `pem-rfc7468 1.0.0`, `spki 0.8.1`
+- `rand 0.9.5` / `rand_core 0.9.5` (`num-bigint-dig 0.9.1`) alongside `rand_core 0.10.1`
+- `sha3 0.11.0` (`kryptering 0.8.2`) alongside `sha3 0.12.0` (`ml-kem 0.3.7`)
 - `syn 2.0.119` alongside `syn 3.0.10` (proc-macro crates)
 
 ### Unblock condition for X.509 / DER / SPKI
@@ -107,17 +115,19 @@ in one coordinated commit.
 ## Verification
 
 Provider checks use separate feature sets (the workspace deliberately rejects
-`--all-features`). Completed checks on 2026-12-08:
+`--all-features`). Completed checks on 2026-12-09:
 
-- `cargo outdated --workspace --depth 1`: all dependencies up to date.
-- `cargo audit --deny warnings --json`: 0 vulnerabilities, 0 warnings, 271 resolved packages.
-- `cargo test --locked --workspace --lib`: 240 passed, 0 failed.
-- `cargo test --locked --workspace --lib --no-default-features --features aws-lc,legacy-algorithms,pkcs11`: 207 passed, 0 failed.
+- `cargo audit --deny warnings`: 0 vulnerabilities, 0 warnings, 268 resolved packages.
+- `cargo tree --locked --workspace -e normal`: verified `clap` is absent from default normal library builds and present under `-p bergshamra --features cli`.
+- `cargo tree --locked --workspace --no-default-features --features aws-lc,legacy-algorithms,pkcs11 -e normal`: verified zero RustCrypto primitive crates and no `clap` in the AWS-LC tree.
+- `cargo test --locked --workspace --lib`: 294 passed, 0 failed.
+- `cargo test --locked -p bergshamra --features cli --bin bergshamra --test dsig_debug`: 8 passed (7 CLI unit tests + 1 CLI integration test), 0 failed.
+- `cargo test --locked --workspace --no-default-features --features aws-lc,legacy-algorithms,pkcs11 --lib`: 260 passed, 0 failed.
 - `cargo test --locked -p bergshamra-dsig --test trusted_key_set`: 17 passed (default) and 17 passed (AWS-LC).
-- `cargo clippy --locked -p bergshamra-keys -p bergshamra-crypto -p bergshamra-pkcs12 --all-targets -- -D warnings`: clean for both default and AWS-LC feature sets.
-- `cargo tree -e normal --no-default-features --features aws-lc,legacy-algorithms,pkcs11 -p bergshamra`: verified zero RustCrypto primitive crates in the AWS-LC tree.
-- `cargo +1.88.0 check --locked --workspace`: passed.
-- `cargo fmt --check -p bergshamra-keys`: passed.
+- `cargo clippy --locked` with `-D warnings`: clean across default, CLI, RustCrypto complete, and AWS-LC feature sets.
+- `cargo doc --locked --workspace --no-default-features --features rustcrypto,legacy-algorithms,post-quantum,pkcs11 --no-deps` with `RUSTDOCFLAGS="-D warnings"`: passed.
+- `cargo +1.88.0 check --locked --workspace` and `cargo +1.88.0 check --locked -p bergshamra --features cli`: passed.
+- `cargo fmt --all -- --check`: passed.
 
 ## Re-evaluation
 

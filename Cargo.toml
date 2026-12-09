@@ -77,7 +77,6 @@ p521 = { version = "0.14", features = ["ecdh", "pkcs8"] }
 ed25519-dalek = { version = "3", features = ["pkcs8", "rand_core"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 zeroize = "1.8"
-rand = "0.10"
 
 # Key formats
 pkcs1 = "0.8"
