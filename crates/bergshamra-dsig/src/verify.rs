@@ -171,12 +171,24 @@ pub fn verify(ctx: &DsigContext, xml: &str) -> Result<VerifyResult, Error> {
     verify_document_with_source(ctx, &doc, Some(xml))
 }
 
-/// Fast single-pass streaming verification for the common root-level enveloped
+/// Return whether resolving KeyInfo can require IDs outside the signature fragment.
+fn key_info_needs_document(doc: &Document<'_>, signature: NodeId) -> bool {
+    let Some(ki) = find_child_element(doc, signature, ns::DSIG, ns::node::KEY_INFO) else {
+        return false;
+    };
+    // The key resolver accepts RetrievalMethod in either the DSig or empty namespace.
+    [ns::DSIG, ""]
+        .iter()
+        .any(|uri| find_child_element(doc, ki, uri, ns::node::RETRIEVAL_METHOD).is_some())
+        || find_child_element(doc, ki, ns::DSIG11, ns::node::KEY_INFO_REFERENCE).is_some()
+}
+
+/// Streaming verification for the common root-level enveloped
 /// signature shape (e.g. SAML metadata federations).
 ///
 /// Parses only the `<ds:Signature>` fragment (~2-4 KiB), streams the rest of
 /// the document directly through C14N into a pipelined hardware-accelerated
-/// digest (verifying XML well-formedness and duplicate IDs in the same pass),
+/// digest after checking literal XML characters, detects duplicate IDs,
 /// and verifies `<SignedInfo>` / `<SignatureValue>` using the exact same
 /// security/trust-anchor checks as [`verify_signature_node`].
 ///
@@ -266,12 +278,8 @@ fn try_verify_streaming(ctx: &DsigContext, xml: &str) -> Result<Option<VerifyRes
 
     // If <KeyInfo> uses RetrievalMethod or KeyInfoReference, fall back to full
     // DOM so cross-document/same-document ID resolution has the full ID map.
-    if let Some(ki) = find_child_element(&sig_doc, sig_node, ns::DSIG, ns::node::KEY_INFO) {
-        if find_child_element(&sig_doc, ki, ns::DSIG, ns::node::RETRIEVAL_METHOD).is_some()
-            || find_child_element(&sig_doc, ki, ns::DSIG11, ns::node::KEY_INFO_REFERENCE).is_some()
-        {
-            return Ok(None);
-        }
+    if key_info_needs_document(&sig_doc, sig_node) {
+        return Ok(None);
     }
 
     // Require exactly one same-document enveloped+C14N reference covering root.
@@ -540,12 +548,8 @@ pub fn plan_enveloped_signature_fragment(
         return None;
     }
 
-    if let Some(ki) = find_child_element(&sig_doc, sig_node, ns::DSIG, ns::node::KEY_INFO) {
-        if find_child_element(&sig_doc, ki, ns::DSIG, ns::node::RETRIEVAL_METHOD).is_some()
-            || find_child_element(&sig_doc, ki, ns::DSIG11, ns::node::KEY_INFO_REFERENCE).is_some()
-        {
-            return None;
-        }
+    if key_info_needs_document(&sig_doc, sig_node) {
+        return None;
     }
 
     let references = find_child_elements(&sig_doc, signed_info, ns::DSIG, ns::node::REFERENCE);
@@ -4511,46 +4515,13 @@ fn resolve_key_info_reference(
     None
 }
 
+/// Build the ID map for `doc`, validating node QNames in the same walk.
+///
+/// ID attributes are matched by local name regardless of prefix (plus
+/// `xml:id`); see `bergshamra_xml::document::IdAttrMatcher` and ADR 0014.
 fn build_id_map(doc: &Document<'_>, attr_names: &[&str]) -> Result<HashMap<String, NodeId>, Error> {
-    const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
-    let mut map = HashMap::new();
-    let mut first_bytes = [false; 256];
-    let mut qual_attrs: Vec<(&str, &str)> = Vec::new();
-    for &name in attr_names {
-        if let Some((pfx, local)) = name.split_once(':') {
-            qual_attrs.push((pfx, local));
-        } else if let Some(&b) = name.as_bytes().first() {
-            first_bytes[b as usize] = true;
-        }
-    }
-    let mut dup_err: Option<String> = None;
-    for id in doc.descendants(doc.root()) {
-        bergshamra_xml::document::validate_node_qnames(doc, id)?;
-        if !doc.has_attributes(id) {
-            continue;
-        }
-        doc.for_each_attribute_full(id, |ns_uri, prefix, local_name, val| {
-            if dup_err.is_some() {
-                return;
-            }
-            let is_id = match (ns_uri, prefix) {
-                (None, None) => {
-                    let b0 = local_name.as_bytes().first().copied().unwrap_or(0);
-                    first_bytes[b0 as usize] && attr_names.contains(&local_name)
-                }
-                (Some(XML_NS), _) if local_name == "id" => true,
-                (_, Some(p)) => !qual_attrs.is_empty() && qual_attrs.contains(&(p, local_name)),
-                _ => false,
-            };
-            if is_id && map.insert(val.to_owned(), id).is_some() {
-                dup_err = Some(val.to_owned());
-            }
-        });
-        if let Some(dup) = dup_err {
-            return Err(Error::XmlStructure(format!("duplicate ID: {dup}")));
-        }
-    }
-    Ok(map)
+    let matcher = bergshamra_xml::document::IdAttrMatcher::new(attr_names.iter().copied());
+    bergshamra_xml::document::build_id_map_with_matcher(doc, &matcher, true)
 }
 
 /// Validate that a reference target is in an expected position relative to the
@@ -4969,6 +4940,44 @@ mod tests {
             bergshamra_keys::KeyUsage::Any,
         ));
         keys
+    }
+
+    /// Both fragment entry points need the full ID map for unqualified RetrievalMethod.
+    #[test]
+    fn unqualified_retrieval_method_requires_document() {
+        let ctx = DsigContext::new_permissive(hmac_keys_manager());
+        for (key_info, eligible) in [
+            ("<ds:KeyInfo/>", true),
+            (
+                r##"<ds:KeyInfo><RetrievalMethod URI="#cert"/></ds:KeyInfo>"##,
+                false,
+            ),
+        ] {
+            let options = crate::sign::EnvelopedSignatureOptions::new(
+                None,
+                algorithm::HMAC_SHA256,
+                algorithm::SHA256,
+                algorithm::EXC_C14N,
+                Some(key_info),
+            );
+            let xml =
+                crate::sign::sign_enveloped_xml(&ctx, "<r><cert Id='cert'/></r>", options).unwrap();
+            let info = bergshamra_c14n::stream::inspect_enveloped_signature(&xml, &["Id"]).unwrap();
+            let plan = plan_enveloped_signature_fragment(
+                &ctx,
+                &xml[info.sig_range],
+                info.root_node_index,
+                info.sig_node_index,
+                &info.root_ids,
+                &info.root_ns_decls,
+                info.root_has_xml_attrs,
+            );
+            assert_eq!(plan.is_some(), eligible);
+            assert_eq!(
+                try_verify_streaming(&ctx, &xml).unwrap().is_some(),
+                eligible
+            );
+        }
     }
 
     /// XML-DSig template with a `SignedInfo` that intentionally has no

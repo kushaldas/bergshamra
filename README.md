@@ -205,6 +205,14 @@ documents that contain duplicate ID values across any registered ID attribute
 `DsigContext::add_id_attr`). Both `verify` and `sign` return an error if a
 duplicate is found.
 
+ID attributes are matched by **local name**, whatever prefix or namespace they
+carry: `wsu:Id` and `saml:ID` are ID attributes without registration, and
+`Id="a"` on one element collides with `wsu:Id="a"` on another. A name
+registered as `"wsu:Id"` contributes its local part, so it does not matter
+which prefix a document binds to that namespace. One value repeated on a
+single element (`Id="a" wsu:Id="a"`) is not a duplicate. See
+`docs/adr/0014-id-attributes-match-by-local-name.md`.
+
 The lower-level `XmlDocument::build_id_map` helper also rejects duplicate ID
 values and returns `Err(Error::XmlStructure("duplicate ID: ...".into()))`
 instead of silently overwriting the earlier element.

@@ -54,7 +54,18 @@ pub fn sign(ctx: &DsigContext, template_xml: &str) -> Result<String, Error> {
 ///
 /// Returns an error when parsing, reference resolution, transform execution,
 /// digesting, key resolution, or signature generation fails.
-pub fn sign_owned(ctx: &DsigContext, mut result_xml: String) -> Result<String, Error> {
+pub fn sign_owned(ctx: &DsigContext, result_xml: String) -> Result<String, Error> {
+    sign_owned_with_target(ctx, result_xml, |doc| {
+        find_element(doc, ns::DSIG, ns::node::SIGNATURE)
+    })
+}
+
+/// Locate the same template after each reparse, since inserting a digest can shift node IDs.
+fn sign_owned_with_target(
+    ctx: &DsigContext,
+    mut result_xml: String,
+    signature_target: impl Fn(&Document<'_>) -> Option<NodeId>,
+) -> Result<String, Error> {
     let doc = uppsala::parse(&result_xml).map_err(|e| Error::XmlParse(e.to_string()))?;
 
     // Build ID map
@@ -64,8 +75,8 @@ pub fn sign_owned(ctx: &DsigContext, mut result_xml: String) -> Result<String, E
     let initial_id_map = build_id_map(&doc, &id_attrs)?;
 
     // Find Signature element
-    let sig_node = find_element(&doc, ns::DSIG, ns::node::SIGNATURE)
-        .ok_or_else(|| Error::MissingElement("Signature".into()))?;
+    let sig_node =
+        signature_target(&doc).ok_or_else(|| Error::MissingElement("Signature".into()))?;
     let signed_info = find_child_element(&doc, sig_node, ns::DSIG, ns::node::SIGNED_INFO)
         .ok_or_else(|| Error::MissingElement("SignedInfo".into()))?;
 
@@ -230,8 +241,8 @@ pub fn sign_owned(ctx: &DsigContext, mut result_xml: String) -> Result<String, E
         // Re-parse current state so same-document refs see filled DigestValues
         let cur_doc = uppsala::parse(&result_xml).map_err(|e| Error::XmlParse(e.to_string()))?;
         let cur_id_map = build_id_map(&cur_doc, &id_attrs)?;
-        let cur_sig = find_element(&cur_doc, ns::DSIG, ns::node::SIGNATURE)
-            .ok_or_else(|| Error::MissingElement("Signature".into()))?;
+        let cur_sig =
+            signature_target(&cur_doc).ok_or_else(|| Error::MissingElement("Signature".into()))?;
         let cur_signed_info =
             find_child_element(&cur_doc, cur_sig, ns::DSIG, ns::node::SIGNED_INFO)
                 .ok_or_else(|| Error::MissingElement("SignedInfo".into()))?;
@@ -376,8 +387,8 @@ pub fn sign_owned(ctx: &DsigContext, mut result_xml: String) -> Result<String, E
     // Now canonicalize SignedInfo and compute signature
     // Re-parse the updated XML
     let updated_doc = uppsala::parse(&result_xml).map_err(|e| Error::XmlParse(e.to_string()))?;
-    let updated_sig = find_element(&updated_doc, ns::DSIG, ns::node::SIGNATURE)
-        .ok_or_else(|| Error::MissingElement("Signature".into()))?;
+    let updated_sig =
+        signature_target(&updated_doc).ok_or_else(|| Error::MissingElement("Signature".into()))?;
     let updated_signed_info =
         find_child_element(&updated_doc, updated_sig, ns::DSIG, ns::node::SIGNED_INFO)
             .ok_or_else(|| Error::MissingElement("SignedInfo".into()))?;
@@ -563,6 +574,10 @@ pub struct EnvelopedSignatureOptions<'a> {
     /// CanonicalizationMethod algorithm URI.
     pub c14n_method: &'a str,
     /// Optional pre-built `<ds:KeyInfo>` fragment.
+    ///
+    /// Empty `<ds:X509Data/>`, `<ds:KeyValue/>`, `<dsig11:DEREncodedKeyValue/>`
+    /// and `EncryptedKey` placeholders in it are filled from the signing key,
+    /// identically on the streaming path and the DOM fallback.
     pub key_info_xml: Option<&'a str>,
 }
 
@@ -777,19 +792,49 @@ pub fn build_enveloped_signature_from_digest(
         .ok_or_else(|| Error::MissingElement("SignatureValue".into()))?;
     replace_element_text(&mut sig_doc, sig_value_id, sig_b64);
 
+    let compact = uppsala::XmlWriteOptions::compact();
     if ctx.hsm_signer.is_none() {
         let key = ctx.keys_manager.first_key()?;
         if !key.x509_chain.is_empty() {
             populate_x509_data_document(&mut sig_doc, sig_node, &key.x509_chain);
         }
+
+        // Fill the same KeyInfo placeholders as the DOM template signer
+        // (`sign_owned_with_target`), so the output of `sign_enveloped_xml`
+        // does not depend on whether the payload took the streaming path or
+        // the DOM fallback. Only the wrapper holding the Signature is
+        // re-parsed, and only when such a placeholder is present.
+        let has_key_placeholder = sig_doc.descendants(sig_node).into_iter().any(|id| {
+            sig_doc.element(id).is_some_and(|elem| {
+                let ns_uri = elem.name.namespace_uri.as_deref().unwrap_or("");
+                let local = &*elem.name.local_name;
+                (local == ns::node::KEY_VALUE && ns_uri == ns::DSIG)
+                    || (local == ns::node::DER_ENCODED_KEY_VALUE && ns_uri == ns::DSIG11)
+                    || (local == "EncryptedKey" && (ns_uri == ns::ENC || ns_uri.is_empty()))
+            })
+        });
+        if has_key_placeholder {
+            let mut wrapper_xml = sig_doc.node_to_xml_with_options(wrap_root, &compact);
+            wrapper_xml = populate_key_value(&wrapper_xml, &key.data)?;
+            wrapper_xml = populate_der_encoded_key_value(&wrapper_xml, &key.data)?;
+            wrapper_xml = encrypt_session_key_in_template(&wrapper_xml, key, &ctx.keys_manager)?;
+            let filled = uppsala::parse(&wrapper_xml)
+                .map_err(|e| Error::XmlParse(format!("populated signature template: {e}")))?;
+            let filled_root = filled
+                .document_element()
+                .ok_or_else(|| Error::MissingElement("wrapper root".into()))?;
+            let filled_sig =
+                find_child_element(&filled, filled_root, ns::DSIG, ns::node::SIGNATURE)
+                    .ok_or_else(|| Error::MissingElement("Signature".into()))?;
+            return Ok(filled.node_to_xml_with_options(filled_sig, &compact));
+        }
     }
 
-    let compact = uppsala::XmlWriteOptions::compact();
     Ok(sig_doc.node_to_xml_with_options(sig_node, &compact))
 }
 
 /// Build an enveloped `<ds:Signature>` as the document element's first child
-/// and sign raw XML text in a single streaming pass whenever possible.
+/// and sign raw XML text with streaming canonicalization whenever possible.
 ///
 /// For standard Exclusive or Inclusive 1.0 C14N targeting the whole document or
 /// the document element's ID, this streams `xml` directly through C14N into a
@@ -797,7 +842,8 @@ pub fn build_enveloped_signature_from_digest(
 /// builds and signs only the small `<ds:Signature>` fragment, and splices it
 /// into the output string with a single allocation. Non-standard shapes (such
 /// as C14N 1.1, non-root `reference_id`, or `<!DOCTYPE`) fall back cleanly to
-/// the DOM template signer.
+/// the DOM template signer, which targets the inserted child even when the
+/// document element is itself a DSig Signature.
 pub fn sign_enveloped_xml(
     ctx: &DsigContext,
     xml: &str,
@@ -907,7 +953,7 @@ pub fn sign_enveloped_xml(
         }
     }
 
-    // Fallback: insert template into XML and run `sign_owned`.
+    // Parse the template in its payload context so inherited namespaces resolve.
     let ref_uri = match options.reference_id {
         Some(id) => format!("#{}", escape_xml_attr(id)),
         None => String::new(),
@@ -939,7 +985,10 @@ pub fn sign_enveloped_xml(
     template.push_str(&xml[..offset]);
     template.push_str(&signature);
     template.push_str(&xml[offset..]);
-    sign_owned(ctx, template)
+    // The inserted template is the first child even when the root is itself a Signature.
+    sign_owned_with_target(ctx, template, |doc| {
+        doc.first_child(doc.document_element()?)
+    })
 }
 
 fn root_start_tag_end_pull(xml: &str) -> Result<usize, Error> {
@@ -1639,46 +1688,13 @@ fn find_child_elements(
         .collect()
 }
 
+/// Build the ID map for `doc`, validating node QNames in the same walk.
+///
+/// ID attributes are matched by local name regardless of prefix (plus
+/// `xml:id`); see `bergshamra_xml::document::IdAttrMatcher` and ADR 0014.
 fn build_id_map(doc: &Document<'_>, attr_names: &[&str]) -> Result<HashMap<String, NodeId>, Error> {
-    const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
-    let mut map = HashMap::new();
-    let mut first_bytes = [false; 256];
-    let mut qual_attrs: Vec<(&str, &str)> = Vec::new();
-    for &name in attr_names {
-        if let Some((pfx, local)) = name.split_once(':') {
-            qual_attrs.push((pfx, local));
-        } else if let Some(&b) = name.as_bytes().first() {
-            first_bytes[b as usize] = true;
-        }
-    }
-    let mut dup_err: Option<String> = None;
-    for id in doc.descendants(doc.root()) {
-        bergshamra_xml::document::validate_node_qnames(doc, id)?;
-        if !doc.has_attributes(id) {
-            continue;
-        }
-        doc.for_each_attribute_full(id, |ns_uri, prefix, local_name, val| {
-            if dup_err.is_some() {
-                return;
-            }
-            let is_id = match (ns_uri, prefix) {
-                (None, None) => {
-                    let b0 = local_name.as_bytes().first().copied().unwrap_or(0);
-                    first_bytes[b0 as usize] && attr_names.contains(&local_name)
-                }
-                (Some(XML_NS), _) if local_name == "id" => true,
-                (_, Some(p)) => !qual_attrs.is_empty() && qual_attrs.contains(&(p, local_name)),
-                _ => false,
-            };
-            if is_id && map.insert(val.to_owned(), id).is_some() {
-                dup_err = Some(val.to_owned());
-            }
-        });
-        if let Some(dup) = dup_err {
-            return Err(Error::XmlStructure(format!("duplicate ID: {dup}")));
-        }
-    }
-    Ok(map)
+    let matcher = bergshamra_xml::document::IdAttrMatcher::new(attr_names.iter().copied());
+    bergshamra_xml::document::build_id_map_with_matcher(doc, &matcher, true)
 }
 
 /// Resolve a reference URI into the node-set shape used by the signing fast path.
@@ -3092,6 +3108,74 @@ mod tests {
         assert!(result.is_valid(), "signed document must verify: {result:?}");
     }
 
+    /// Signing targets the inserted child, while first-signature verification targets the root.
+    #[test]
+    fn enveloped_xml_preserves_signature_targets() {
+        let ctx = hmac_signing_context();
+        for (name, binding) in [("s:Signature", "xmlns:s"), ("Signature", "xmlns")] {
+            let payload = format!(
+                "<{name} {binding}='{ns}'><Data Id='d'/></{name}>",
+                ns = ns::DSIG
+            );
+            // The child ID forces DOM signing. A whole-document reference exercises streaming.
+            for reference in [Some("d"), None] {
+                let options = EnvelopedSignatureOptions::new(
+                    reference,
+                    algorithm::HMAC_SHA256,
+                    algorithm::SHA256,
+                    algorithm::EXC_C14N,
+                    None,
+                );
+                let signed = sign_enveloped_xml(&ctx, &payload, options).unwrap();
+                let results = crate::verify::verify_all(&ctx, &signed).unwrap();
+                assert_eq!(results.len(), 2);
+                assert!(!results[0].is_valid());
+                assert!(results[1].is_valid());
+                assert!(
+                    matches!(crate::verify::verify(&ctx, &signed), Err(Error::MissingElement(name)) if name == "SignedInfo")
+                );
+            }
+        }
+    }
+
+    /// Character validity applies even when reference processing discards comments.
+    #[test]
+    fn excluded_comments_require_xml_characters() {
+        let ctx = hmac_signing_context();
+        let options = EnvelopedSignatureOptions::new(
+            None,
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            None,
+        );
+        let payload = "<r><!--valid--></r>";
+        let signed = sign_enveloped_xml(&ctx, payload, options.clone()).unwrap();
+        assert!(crate::verify::verify(&ctx, &signed).unwrap().is_valid());
+        for invalid in ["\0", "\u{ffff}"] {
+            assert!(matches!(
+                sign_enveloped_xml(&ctx, &payload.replace("valid", invalid), options.clone()),
+                Err(Error::XmlParse(_))
+            ));
+            assert!(matches!(
+                crate::verify::verify(
+                    &ctx,
+                    &signed.replace("<!--valid-->", &format!("<!--{invalid}-->"))
+                ),
+                Err(Error::XmlParse(_))
+            ));
+            assert!(matches!(
+                bergshamra_c14n::canonicalize(
+                    &payload.replace("valid", invalid),
+                    C14nMode::Exclusive,
+                    None,
+                    &[] as &[&str]
+                ),
+                Err(Error::XmlParse(_))
+            ));
+        }
+    }
+
     #[test]
     fn sign_enveloped_document_with_node_signs_inserted_node_not_first_signature() {
         // The document element is itself a ds:Signature, so a lookup-based
@@ -3622,6 +3706,149 @@ mod tests {
         assert!(
             matches!(err, Error::XmlStructure(ref m) if m.contains("duplicate ID: body-1")),
             "expected duplicate ID error, got: {err:?}"
+        );
+    }
+
+    const WSU_NS: &str =
+        "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd";
+
+    /// Regression (differential review 2026-12-09, finding 1): a prefixed
+    /// `wsu:Id` is an ID attribute without registration, so it resolves as a
+    /// reference target on both the streaming path and the DOM fallback.
+    #[test]
+    fn unregistered_prefixed_id_resolves_as_reference_target() {
+        let ctx = hmac_signing_context();
+        let options = EnvelopedSignatureOptions::new(
+            Some("b"),
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            None,
+        );
+        // The DOCTYPE forces the DOM signer and the DOM verifier.
+        for prolog in ["", "<!DOCTYPE r>"] {
+            let xml = format!(r#"{prolog}<r xmlns:wsu="{WSU_NS}" wsu:Id="b"><d>x</d></r>"#);
+            let signed = sign_enveloped_xml(&ctx, &xml, options.clone())
+                .unwrap_or_else(|e| panic!("sign with prolog {prolog:?}: {e}"));
+            let res = crate::verify::verify(&ctx, &signed).expect("verify");
+            assert!(res.is_valid(), "prolog {prolog:?}: {res:?}");
+        }
+    }
+
+    /// Regression (differential review 2026-12-09, finding 1): `Id="a"` on the
+    /// signed element and `wsu:Id="a"` on another element is a duplicate ID
+    /// for signing and for verification, on the streaming and DOM paths, with
+    /// nothing registered. A WS-Security consumer would otherwise be free to
+    /// resolve `a` to the second element.
+    #[test]
+    fn unregistered_prefixed_id_collides_with_unprefixed_id() {
+        let ctx = hmac_signing_context();
+        let options = EnvelopedSignatureOptions::new(
+            Some("a"),
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            None,
+        );
+        let is_dup = |res: Result<_, Error>| matches!(res, Err(Error::XmlStructure(ref m)) if m.contains("duplicate ID: a"));
+
+        for prolog in ["", "<!DOCTYPE r>"] {
+            let clean = format!(r#"{prolog}<r xmlns:wsu="{WSU_NS}" Id="a"><d>x</d></r>"#);
+            let signed = sign_enveloped_xml(&ctx, &clean, options.clone()).expect("sign clean");
+            assert!(crate::verify::verify(&ctx, &signed)
+                .expect("verify clean")
+                .is_valid());
+
+            // Verification: an added element claims the same value via wsu:Id.
+            let wrapped = signed.replace("<d>x</d>", r#"<d>x</d><x wsu:Id="a"/>"#);
+            assert_ne!(wrapped, signed);
+            assert!(
+                is_dup(crate::verify::verify(&ctx, &wrapped).map(|_| ())),
+                "verify must reject duplicate (prolog {prolog:?})"
+            );
+
+            // Signing: the same payload shape is refused up front.
+            let dup = clean.replace("<d>x</d>", r#"<d>x</d><x wsu:Id="a"/>"#);
+            assert!(
+                is_dup(sign_enveloped_xml(&ctx, &dup, options.clone()).map(|_| ())),
+                "sign must reject duplicate (prolog {prolog:?})"
+            );
+        }
+    }
+
+    /// A qualified registration matches on the local name, so a document that
+    /// binds the namespace to a different prefix is handled the same way.
+    #[test]
+    fn registered_qualified_id_is_independent_of_document_prefix() {
+        let mut ctx = hmac_signing_context();
+        ctx.add_id_attr("wsu:Ref");
+        let options = EnvelopedSignatureOptions::new(
+            Some("b"),
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            None,
+        );
+        for prolog in ["", "<!DOCTYPE r>"] {
+            let xml = format!(r#"{prolog}<r xmlns:u="{WSU_NS}" u:Ref="b"><d>x</d></r>"#);
+            let signed = sign_enveloped_xml(&ctx, &xml, options.clone()).expect("sign");
+            assert!(crate::verify::verify(&ctx, &signed)
+                .expect("verify")
+                .is_valid());
+
+            let dup = xml.replace("<d>x</d>", r#"<d Ref="b">x</d>"#);
+            let err = sign_enveloped_xml(&ctx, &dup, options.clone())
+                .expect_err("duplicate across prefixes must be rejected");
+            assert!(
+                matches!(err, Error::XmlStructure(ref m) if m.contains("duplicate ID: b")),
+                "got: {err:?}"
+            );
+        }
+    }
+
+    /// Regression (differential review 2026-12-09, finding 3): KeyInfo
+    /// placeholders are filled the same way whether `sign_enveloped_xml`
+    /// streams the payload or falls back to the DOM signer.
+    #[test]
+    fn sign_enveloped_xml_fills_key_info_placeholders_on_both_paths() {
+        let ctx = rsa_cert_signing_context();
+        let key_info = r#"<ds:KeyInfo><ds:KeyValue/><dsig11:DEREncodedKeyValue xmlns:dsig11="http://www.w3.org/2009/xmldsig11#"/><ds:X509Data/></ds:KeyInfo>"#;
+        let options = EnvelopedSignatureOptions::new(
+            None,
+            algorithm::RSA_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            Some(key_info),
+        );
+        let key_info_of = |signed: &str| {
+            let start = signed.find("<ds:KeyInfo").expect("KeyInfo start");
+            let end = signed.find("</ds:KeyInfo>").expect("KeyInfo end");
+            signed[start..end].to_owned()
+        };
+
+        let streamed = sign_enveloped_xml(&ctx, "<r><d/></r>", options.clone()).expect("stream");
+        let fallback =
+            sign_enveloped_xml(&ctx, "<!DOCTYPE r><r><d/></r>", options).expect("DOM fallback");
+
+        for (label, signed) in [("streaming", &streamed), ("DOM fallback", &fallback)] {
+            let ki = key_info_of(signed);
+            assert!(ki.contains("RSAKeyValue"), "{label}: KeyValue empty: {ki}");
+            assert!(
+                !ki.contains("DEREncodedKeyValue/>")
+                    && !ki.contains("></dsig11:DEREncodedKeyValue"),
+                "{label}: DEREncodedKeyValue empty: {ki}"
+            );
+            assert!(
+                ki.contains("X509Certificate"),
+                "{label}: X509Data empty: {ki}"
+            );
+            let res = crate::verify::verify(&ctx, signed).expect("verify");
+            assert!(res.is_valid(), "{label}: {res:?}");
+        }
+        assert_eq!(
+            key_info_of(&streamed),
+            key_info_of(&fallback),
+            "both paths must emit the same KeyInfo"
         );
     }
 }

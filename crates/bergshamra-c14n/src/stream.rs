@@ -12,6 +12,7 @@
 
 use crate::{escape, C14nMode, C14nSink};
 use bergshamra_core::{ns, Error};
+use bergshamra_xml::document::IdAttrMatcher;
 use memchr::memchr;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
@@ -23,7 +24,7 @@ const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
 const BUF_CAPACITY: usize = 96 * 1024;
 const BUF_FLUSH_THRESHOLD: usize = 88 * 1024;
 
-/// Options controlling single-pass streaming canonicalization for DSig and C14N.
+/// Options controlling streaming canonicalization for DSig and C14N.
 #[derive(Debug, Clone)]
 pub struct StreamOptions<'a> {
     /// C14N algorithm (Inclusive 1.0 or Exclusive 1.0, with/without comments).
@@ -40,8 +41,10 @@ pub struct StreamOptions<'a> {
     /// Optional byte range of an enveloped `<ds:Signature>...</ds:Signature>`
     /// element to exclude from canonical output.
     pub skip_range: Option<Range<usize>>,
-    /// ID attribute local names to check for duplicates (in addition to
-    /// `xml:id`). Empty slice disables ID tracking.
+    /// ID attribute names to check for duplicates (in addition to `xml:id`).
+    /// Attributes are matched by local name whatever their prefix, and a
+    /// qualified entry such as `wsu:Id` contributes its local part; see
+    /// [`IdAttrMatcher`]. Empty slice disables ID tracking.
     pub id_attrs: &'a [&'a str],
     /// Pre-existing ID values (e.g. parsed from an excluded `<ds:Signature>`)
     /// seeded into the duplicate-ID detector before streaming.
@@ -50,7 +53,7 @@ pub struct StreamOptions<'a> {
     pub expected_root_id: Option<&'a str>,
 }
 
-/// Metadata captured during a completed single-pass streaming canonicalization.
+/// Metadata captured during a completed streaming canonicalization.
 #[derive(Debug, Clone)]
 pub struct StreamInfo {
     /// Byte offset immediately after the root element's start tag `>`.
@@ -201,6 +204,58 @@ fn format_ns_decl_bytes(prefix: &str, uri: &str) -> Vec<u8> {
 }
 
 const STREAM_MAP_THRESHOLD: usize = 16;
+
+/// Prefixes declared on the element currently being scanned, used to reject
+/// a repeated `xmlns`/`xmlns:p` on one start tag.
+///
+/// A short linear list covers ordinary elements. Past
+/// [`ElemNsSeen::LINEAR_LIMIT`] declarations it switches to a hash set so an
+/// element carrying tens of thousands of declarations costs linear rather
+/// than quadratic time on unauthenticated input (ADR 0015).
+struct ElemNsSeen<'a> {
+    list: Vec<&'a str>,
+    set: FxHashSet<&'a str>,
+}
+
+impl<'a> ElemNsSeen<'a> {
+    const LINEAR_LIMIT: usize = 16;
+
+    fn new() -> Self {
+        Self {
+            list: Vec::with_capacity(Self::LINEAR_LIMIT),
+            set: FxHashSet::default(),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.list.clear();
+        if !self.set.is_empty() {
+            self.set.clear();
+        }
+    }
+
+    /// Record `prefix`; returns `false` if it was already declared on this
+    /// element.
+    #[inline]
+    fn insert(&mut self, prefix: &'a str) -> bool {
+        if self.list.len() < Self::LINEAR_LIMIT {
+            if self.list.contains(&prefix) {
+                return false;
+            }
+            self.list.push(prefix);
+            return true;
+        }
+        if self.set.is_empty() {
+            self.set.extend(self.list.iter().copied());
+        }
+        if !self.set.insert(prefix) {
+            return false;
+        }
+        self.list.push(prefix);
+        true
+    }
+}
 
 /// Interned namespace scope/rendered table for streaming C14N.
 ///
@@ -788,12 +843,7 @@ fn decode_entity(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
             }
             v
         };
-        // XML 1.0 §2.2 Char production
-        let valid_xml_char = matches!(
-            code,
-            0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
-        );
-        if !valid_xml_char {
+        if !is_xml_char(code) {
             return None;
         }
         let ch = char::from_u32(code)?;
@@ -1048,6 +1098,11 @@ fn stream_element_text<W: C14nSink>(
     }
 }
 
+/// XML 1.0 section 2.2 permits these scalar values in literals and character references.
+fn is_xml_char(code: u32) -> bool {
+    matches!(code, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+}
+
 /// Find `-->` starting at `pos` (after `<!--`). Rejects `--` inside comment
 /// and `--->` per XML 1.0 §2.5.
 fn find_comment_end(bytes: &[u8], pos: usize) -> Option<usize> {
@@ -1096,7 +1151,7 @@ fn find_cdata_end(bytes: &[u8], pos: usize) -> Option<usize> {
 /// of the document element without parsing the whole document.
 ///
 /// Returns `None` if `<!DOCTYPE` is present, if the root element is
-/// self-closing, or if no direct-child `<ds:Signature>` is found before the
+/// self-closing or itself a DSig Signature, or if no direct-child `<ds:Signature>` is found before the
 /// first non-Signature child element (so the caller falls back to full DOM
 /// parsing).
 pub fn inspect_enveloped_signature(xml: &str, id_attrs: &[&str]) -> Option<EnvelopedSigInfo> {
@@ -1152,9 +1207,10 @@ pub fn inspect_enveloped_signature(xml: &str, id_attrs: &[&str]) -> Option<Envel
     // 2. Document element start tag
     let root_node_index = next_node_index;
     next_node_index += 1;
-    let (_root_qname, _root_colon, mut p) = parse_ascii_qname(xml, bytes, pos + 1)?;
+    let (root_qname, _, mut p) = parse_ascii_qname(xml, bytes, pos + 1)?;
     let mut root_ns_decls: Vec<(String, String)> = Vec::new();
     let mut root_ids: Vec<String> = Vec::new();
+    let id_matcher = IdAttrMatcher::new(id_attrs.iter().copied());
     let mut root_has_xml_attrs = false;
     let mut scratch = String::new();
 
@@ -1190,16 +1246,26 @@ pub fn inspect_enveloped_signature(xml: &str, id_attrs: &[&str]) -> Option<Envel
                 root_ns_decls.push((local.to_owned(), val_str.to_owned()));
             } else if pfx == "xml" {
                 root_has_xml_attrs = true;
-                if local == "id" || id_attrs.contains(&attr_name) {
+                if local == "id" || id_matcher.matches_local(local) {
                     root_ids.push(val_str.to_owned());
                 }
-            } else if id_attrs.contains(&attr_name) {
+            } else if id_matcher.matches_local(local) {
                 root_ids.push(val_str.to_owned());
             }
-        } else if id_attrs.contains(&attr_name) {
+        } else if id_matcher.matches_local(attr_name) {
             root_ids.push(val_str.to_owned());
         }
         p = next_p;
+    }
+
+    // A Signature at the root is already the first signature in document order.
+    let (prefix, local) = root_qname.split_once(':').unwrap_or(("", root_qname));
+    if local == ns::node::SIGNATURE
+        && root_ns_decls
+            .iter()
+            .any(|(p, uri)| p == prefix && uri == ns::DSIG)
+    {
+        return None;
     }
 
     // 3. Scan direct children of root for `<ds:Signature>` (allowing leading
@@ -1493,9 +1559,7 @@ struct SegmentCfg<'a> {
     skip_start: usize,
     skip_end: usize,
     track_ids: bool,
-    has_qual_id_attrs: bool,
-    id_attrs: &'a [&'a str],
-    id_first_bytes: &'a [bool; 256],
+    id_matcher: &'a IdAttrMatcher<'a>,
 }
 
 /// Run the streaming XML -> C14N loop starting inside the root element (at
@@ -1524,15 +1588,14 @@ fn run_stream_segment<'a, W: C14nSink>(
     let skip_start = cfg.skip_start;
     let skip_end = cfg.skip_end;
     let track_ids = cfg.track_ids;
-    let has_qual_id_attrs = cfg.has_qual_id_attrs;
-    let id_attrs = cfg.id_attrs;
-    let id_first_bytes = cfg.id_first_bytes;
+    let id_matcher = cfg.id_matcher;
+    let mut elem_ids: Vec<Cow<'a, str>> = Vec::new();
 
     let mut scratch = String::with_capacity(256);
     let mut raw_attrs: Vec<(&'a str, Option<usize>, ValRef<'a>)> = Vec::with_capacity(16);
     let mut attrs: Vec<ParsedAttr<'a>> = Vec::with_capacity(16);
     let mut ns_decl_slots: Vec<(usize, bool)> = Vec::with_capacity(16);
-    let mut elem_ns_seen: Vec<&'a str> = Vec::with_capacity(8);
+    let mut elem_ns_seen: ElemNsSeen<'a> = ElemNsSeen::new();
     let mut tag_stack: Vec<(&'a str, usize, usize)> = Vec::with_capacity(32);
     tag_stack.push((root_qname, root_inscope_mark, root_rendered_mark));
 
@@ -1793,6 +1856,7 @@ fn run_stream_segment<'a, W: C14nSink>(
         attrs.clear();
         ns_decl_slots.clear();
         elem_ns_seen.clear();
+        elem_ids.clear();
         let mut self_closing = false;
 
         loop {
@@ -1834,10 +1898,9 @@ fn run_stream_segment<'a, W: C14nSink>(
             p = next_p;
 
             if aname == "xmlns" {
-                if elem_ns_seen.contains(&"") {
+                if !elem_ns_seen.insert("") {
                     return SegmentExit::Fallback;
                 }
-                elem_ns_seen.push("");
                 let uri_cow = val_to_cow(vref, &scratch);
                 if uri_cow.as_ref() == XML_NS || uri_cow.as_ref() == XMLNS_NS {
                     return SegmentExit::Fallback;
@@ -1847,10 +1910,9 @@ fn run_stream_segment<'a, W: C14nSink>(
                 let apfx = &aname[..ac];
                 if apfx == "xmlns" {
                     let decl_pfx = &aname[ac + 1..];
-                    if decl_pfx == "xmlns" || elem_ns_seen.contains(&decl_pfx) {
+                    if decl_pfx == "xmlns" || !elem_ns_seen.insert(decl_pfx) {
                         return SegmentExit::Fallback;
                     }
-                    elem_ns_seen.push(decl_pfx);
                     let uri_cow = val_to_cow(vref, &scratch);
                     if decl_pfx == "xml" {
                         if uri_cow.as_ref() != XML_NS {
@@ -1903,23 +1965,21 @@ fn run_stream_segment<'a, W: C14nSink>(
             };
 
             if track_ids {
-                let is_id = match prefix {
-                    None => {
-                        id_first_bytes[local.as_bytes()[0] as usize] && id_attrs.contains(&local)
-                    }
-                    Some("xml") => {
-                        local == "id" || (has_qual_id_attrs && id_attrs.contains(&aname))
-                    }
-                    Some(_) => has_qual_id_attrs && id_attrs.contains(&aname),
-                };
+                let is_id =
+                    id_matcher.matches_local(local) || (prefix == Some("xml") && local == "id");
                 if is_id {
                     let val_str = vref.as_str(&scratch);
                     let key: Cow<'_, str> = match vref {
                         ValRef::CleanBorrowed(s) | ValRef::RawBorrowed(s) => Cow::Borrowed(s),
                         ValRef::Scratch(s, e) => Cow::Owned(scratch[s..e].to_owned()),
                     };
-                    if !seen_ids.insert(key) && duplicate_id.is_none() {
-                        *duplicate_id = Some(val_str.to_owned());
+                    // The same value repeated on one element names one
+                    // element and is not a duplicate.
+                    if !elem_ids.contains(&key) {
+                        elem_ids.push(key.clone());
+                        if !seen_ids.insert(key) && duplicate_id.is_none() {
+                            *duplicate_id = Some(val_str.to_owned());
+                        }
                     }
                 }
             }
@@ -1977,10 +2037,12 @@ fn run_stream_segment<'a, W: C14nSink>(
     }
 }
 
-/// Stream-canonicalize `xml` directly into `output` in a single pass without
-/// allocating a DOM. For large documents (`>= 2 MiB`), uses speculative
+/// Check literal XML characters, then stream canonical bytes directly into
+/// `output` without allocating a DOM. For large documents (`>= 2 MiB`), uses speculative
 /// parallel chunk canonicalization with exact depth-1 boundary proofs across
 /// up to 4 CPU cores.
+///
+/// Literal characters outside the XML 1.0 Char production cause a parse error.
 ///
 /// Returns:
 /// - `Ok(Some(StreamInfo))` if the entire document was validated and streamed.
@@ -2006,6 +2068,11 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
     parallel_min_bytes: usize,
     allow_parallel: bool,
 ) -> Result<Option<StreamInfo>, Error> {
+    // XML 1.0 Char applies even to discarded comments and skipped byte ranges.
+    // Check literal characters before the sequential or parallel scanner emits bytes.
+    if !xml.chars().all(|ch| is_xml_char(ch as u32)) {
+        return Err(Error::XmlParse("forbidden XML character".into()));
+    }
     let is_exclusive = match opts.mode {
         C14nMode::Exclusive | C14nMode::ExclusiveWithComments => true,
         C14nMode::Inclusive | C14nMode::InclusiveWithComments => false,
@@ -2036,15 +2103,8 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
     let track_ids = !opts.id_attrs.is_empty()
         || opts.expected_root_id.is_some()
         || !opts.initial_ids.is_empty();
-    let mut id_first_bytes = [false; 256];
-    let mut has_qual_id_attrs = false;
-    for &name in opts.id_attrs {
-        if name.contains(':') {
-            has_qual_id_attrs = true;
-        } else if let Some(&b) = name.as_bytes().first() {
-            id_first_bytes[b as usize] = true;
-        }
-    }
+    let id_matcher = IdAttrMatcher::new(opts.id_attrs.iter().copied());
+    let mut root_elem_ids: Vec<Cow<'_, str>> = Vec::new();
     let mut seen_ids: FxHashSet<Cow<'_, str>> = FxHashSet::default();
     let mut duplicate_id: Option<String> = None;
     for &id_val in opts.initial_ids {
@@ -2137,7 +2197,7 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
     let mut raw_attrs: Vec<(&str, Option<usize>, ValRef<'_>)> = Vec::with_capacity(16);
     let mut attrs: Vec<ParsedAttr<'_>> = Vec::with_capacity(16);
     let mut ns_decl_slots: Vec<(usize, bool)> = Vec::with_capacity(16);
-    let mut elem_ns_seen: Vec<&str> = Vec::with_capacity(16);
+    let mut elem_ns_seen = ElemNsSeen::new();
 
     loop {
         let ws_before = p;
@@ -2178,10 +2238,9 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
         p = next_p;
 
         if aname == "xmlns" {
-            if elem_ns_seen.contains(&"") {
+            if !elem_ns_seen.insert("") {
                 return Ok(None);
             }
-            elem_ns_seen.push("");
             let uri_cow = val_to_cow(vref, &scratch);
             if uri_cow.as_ref() == XML_NS || uri_cow.as_ref() == XMLNS_NS {
                 return Ok(None);
@@ -2192,10 +2251,9 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
             let apfx = &aname[..ac];
             if apfx == "xmlns" {
                 let decl_pfx = &aname[ac + 1..];
-                if decl_pfx == "xmlns" || elem_ns_seen.contains(&decl_pfx) {
+                if decl_pfx == "xmlns" || !elem_ns_seen.insert(decl_pfx) {
                     return Ok(None);
                 }
-                elem_ns_seen.push(decl_pfx);
                 let uri_cow = val_to_cow(vref, &scratch);
                 if decl_pfx == "xml" {
                     if uri_cow.as_ref() != XML_NS {
@@ -2252,15 +2310,7 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
         };
 
         if track_ids {
-            let is_id = match prefix {
-                None => {
-                    id_first_bytes[local.as_bytes()[0] as usize] && opts.id_attrs.contains(&local)
-                }
-                Some("xml") => {
-                    local == "id" || (has_qual_id_attrs && opts.id_attrs.contains(&aname))
-                }
-                Some(_) => has_qual_id_attrs && opts.id_attrs.contains(&aname),
-            };
+            let is_id = id_matcher.matches_local(local) || (prefix == Some("xml") && local == "id");
             if is_id {
                 let val_str = vref.as_str(&scratch);
                 if opts.expected_root_id == Some(val_str) {
@@ -2270,8 +2320,11 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
                     ValRef::CleanBorrowed(s) | ValRef::RawBorrowed(s) => Cow::Borrowed(s),
                     ValRef::Scratch(s, e) => Cow::Owned(scratch[s..e].to_owned()),
                 };
-                if !seen_ids.insert(key) && duplicate_id.is_none() {
-                    duplicate_id = Some(val_str.to_owned());
+                if !root_elem_ids.contains(&key) {
+                    root_elem_ids.push(key.clone());
+                    if !seen_ids.insert(key) && duplicate_id.is_none() {
+                        duplicate_id = Some(val_str.to_owned());
+                    }
                 }
             }
         }
@@ -2326,9 +2379,7 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
             skip_start,
             skip_end,
             track_ids,
-            has_qual_id_attrs,
-            id_attrs: opts.id_attrs,
-            id_first_bytes: &id_first_bytes,
+            id_matcher: &id_matcher,
         };
 
         let mut parallel_epilog_pos: Option<usize> = None;
@@ -3083,5 +3134,116 @@ mod tests {
 
         assert_stream_matches_dom(&xml, C14nMode::Inclusive, &[]);
         assert_stream_matches_dom(&xml, C14nMode::Exclusive, &[]);
+    }
+
+    /// Regression (differential review 2026-12-09, finding 1): ID attributes
+    /// are matched by local name whatever their prefix, with nothing
+    /// registered beyond the defaults.
+    #[test]
+    fn stream_treats_prefixed_default_id_names_as_ids() {
+        let defaults = &["Id", "ID", "id", "AssertionID"];
+        let run = |xml: &str, id_attrs: &[&str]| {
+            let mut out = Vec::new();
+            let opts = StreamOptions {
+                mode: C14nMode::Exclusive,
+                inclusive_prefixes: &[],
+                emit_comments: false,
+                include_top_level_misc: false,
+                skip_range: None,
+                id_attrs,
+                initial_ids: &[],
+                expected_root_id: None,
+            };
+            try_stream_canonicalize(xml, &opts, &mut out)
+                .unwrap()
+                .expect("stream-eligible")
+                .duplicate_id
+        };
+
+        // Unprefixed Id on the root, wsu:Id with the same value on a child.
+        let xml = r#"<r xmlns:wsu="urn:wsu" Id="a"><x wsu:Id="a"/></r>"#;
+        assert_eq!(run(xml, defaults).as_deref(), Some("a"));
+        // Same collision between two non-root elements.
+        let xml = r#"<r xmlns:wsu="urn:wsu"><x Id="a"/><y wsu:Id="a"/></r>"#;
+        assert_eq!(run(xml, defaults).as_deref(), Some("a"));
+        // A qualified registration is independent of the document's prefix.
+        let xml = r#"<r xmlns:u="urn:wsu"><x u:Ref="a"/><y Ref="a"/></r>"#;
+        assert_eq!(run(xml, &["wsu:Ref"]).as_deref(), Some("a"));
+        // One value repeated on a single element is not a duplicate...
+        let xml = r#"<r xmlns:wsu="urn:wsu" Id="a" wsu:Id="a"><x ID="b" wsu:Id="b"/></r>"#;
+        assert_eq!(run(xml, defaults), None);
+        // ...but it still collides with another element.
+        let xml = r#"<r xmlns:wsu="urn:wsu"><x ID="b" wsu:Id="b"/><y id="b"/></r>"#;
+        assert_eq!(run(xml, defaults).as_deref(), Some("b"));
+
+        // The inspector reports a prefixed root ID without registration.
+        let xml = r#"<r xmlns:wsu="urn:wsu" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" wsu:Id="b"><ds:Signature><ds:SignedInfo/></ds:Signature></r>"#;
+        let info = inspect_enveloped_signature(xml, defaults).expect("inspect");
+        assert_eq!(info.root_ids, vec!["b"]);
+    }
+
+    /// Regression (differential review 2026-12-09, finding 2): the repeated
+    /// declaration check must not scan a list per declaration once an element
+    /// carries many of them.
+    #[test]
+    fn elem_ns_seen_switches_to_hash_set_past_linear_limit() {
+        let names: Vec<String> = (0..ElemNsSeen::LINEAR_LIMIT * 4)
+            .map(|i| format!("p{i}"))
+            .collect();
+        let mut seen = ElemNsSeen::new();
+        for (i, name) in names.iter().enumerate() {
+            assert!(seen.insert(name), "first insert of {name}");
+            assert_eq!(
+                seen.set.is_empty(),
+                i < ElemNsSeen::LINEAR_LIMIT,
+                "hash set must take over after {} entries",
+                ElemNsSeen::LINEAR_LIMIT
+            );
+        }
+        for name in &names {
+            assert!(!seen.insert(name), "repeat of {name} must be reported");
+        }
+        seen.clear();
+        assert!(seen.list.is_empty() && seen.set.is_empty());
+        assert!(seen.insert("p0"));
+        assert!(!seen.insert("p0"));
+    }
+
+    /// Elements with far more namespace declarations than the linear limit
+    /// canonicalize identically to the DOM path, on the root and on a child,
+    /// and a repeated prefix beyond the limit is still refused.
+    #[test]
+    fn stream_handles_many_namespace_declarations_on_one_element() {
+        let decls: String = (0..2000)
+            .map(|i| format!(r#" xmlns:n{i}="urn:n{i}""#))
+            .collect();
+        let root_xml = format!("<r{decls}><n7:a/><n1999:b n3:c=\"d\"/></r>");
+        let child_xml = format!("<r><item{decls}><n7:a/><n1999:b n3:c=\"d\"/></item></r>");
+        for xml in [&root_xml, &child_xml] {
+            assert_stream_matches_dom(xml, C14nMode::Inclusive, &[]);
+            assert_stream_matches_dom(xml, C14nMode::Exclusive, &[]);
+        }
+
+        for xml in [
+            format!(r#"<r{decls} xmlns:n1500="urn:again"/>"#),
+            format!(r#"<r><item{decls} xmlns:n1500="urn:again"/></r>"#),
+        ] {
+            let mut out = Vec::new();
+            let opts = StreamOptions {
+                mode: C14nMode::Inclusive,
+                inclusive_prefixes: &[],
+                emit_comments: false,
+                include_top_level_misc: true,
+                skip_range: None,
+                id_attrs: &[],
+                initial_ids: &[],
+                expected_root_id: None,
+            };
+            let res = try_stream_canonicalize(&xml, &opts, &mut out);
+            assert!(
+                !matches!(res, Ok(Some(_))),
+                "repeated namespace declaration must not be accepted"
+            );
+        }
     }
 }

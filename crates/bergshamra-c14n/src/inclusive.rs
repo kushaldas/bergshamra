@@ -589,8 +589,16 @@ impl<'a, 'doc> FastIncC14n<'a, 'doc> {
         Ok(())
     }
 
+    /// Collect each inherited XML attribute once, giving the nearest binding precedence.
     fn collect_inherited_xml_attrs_fast(&mut self, id: NodeId) {
         const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+        // Seed with local overrides before walking ancestors from nearest to farthest.
+        let mut seen: BTreeSet<_> = self
+            .attrs_buf
+            .iter()
+            .filter(|attr| attr.ns_uri == XML_NS)
+            .map(|attr| attr.local_name)
+            .collect();
         let mut current = self.doc.parent(id);
         while let Some(anc) = current {
             if self.doc.node_kind_tag_of(anc) == Some(uppsala::NodeKindTag::Element)
@@ -598,12 +606,7 @@ impl<'a, 'doc> FastIncC14n<'a, 'doc> {
             {
                 self.doc
                     .for_each_attribute_full(anc, |ns_uri, _prefix, local_name, value| {
-                        if ns_uri == Some(XML_NS)
-                            && !self
-                                .attrs_buf
-                                .iter()
-                                .any(|a| a.ns_uri == XML_NS && a.local_name == local_name)
-                        {
+                        if ns_uri == Some(XML_NS) && seen.insert(local_name) {
                             self.attrs_buf.push(IncAttr {
                                 ns_uri: XML_NS,
                                 prefix: Some("xml"),
@@ -1564,6 +1567,32 @@ mod tests {
         assert_eq!(
             output,
             "<a><!-- comment0 --><!-- comment1 --><!-- comment2 --></a>"
+        );
+    }
+
+    /// A large omitted attribute set is inherited once, with nearer overrides preserved.
+    #[test]
+    fn subset_inherits_many_xml_attributes() {
+        use std::fmt::Write;
+        let mut xml = String::from("<r");
+        let mut expected = String::from("<c");
+        for i in 0..2000 {
+            write!(xml, " xml:a{i:04}='root'").unwrap();
+            let value = match i {
+                0 => "child",
+                1 => "parent",
+                _ => "root",
+            };
+            write!(expected, " xml:a{i:04}=\"{value}\"").unwrap();
+        }
+        xml.push_str("><p xml:a0001='parent'><c xml:a0000='child'/></p></r>");
+        expected.push_str("></c>");
+        let doc = uppsala::parse(&xml).unwrap();
+        let parent = doc.first_child(doc.document_element().unwrap()).unwrap();
+        let subset = NodeSet::tree_without_comments(doc.first_child(parent).unwrap(), &doc);
+        assert_eq!(
+            canonicalize(&doc, false, Some(&subset)).unwrap(),
+            expected.as_bytes()
         );
     }
 

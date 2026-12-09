@@ -77,6 +77,111 @@ pub fn validate_document_qnames(doc: &Document<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+/// Decides which attributes are ID attributes.
+///
+/// An attribute is an ID attribute when its **local name** equals a
+/// registered name, whatever prefix or namespace it carries. A name registered
+/// in qualified form (`"wsu:Id"`) contributes its local part (`Id`); the prefix
+/// is not compared, because a prefix is only a document-local alias. `xml:id`
+/// is always an ID attribute.
+///
+/// Matching on the local name is deliberately the widest reading. The
+/// duplicate-ID check exists so that Bergshamra and a downstream consumer can
+/// never disagree about which element an ID value names; a consumer that
+/// treats `wsu:Id` as an ID must therefore see `Id="a"` and `wsu:Id="a"` on
+/// two elements rejected even when the caller registered nothing (ADR 0014).
+#[derive(Debug, Clone)]
+pub struct IdAttrMatcher<'a> {
+    locals: Vec<&'a str>,
+    first_bytes: [bool; 256],
+}
+
+impl<'a> IdAttrMatcher<'a> {
+    const XML_NS: &'static str = "http://www.w3.org/XML/1998/namespace";
+
+    /// Build a matcher from registered names, qualified or not.
+    pub fn new<I>(names: I) -> Self
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let mut locals: Vec<&'a str> = Vec::new();
+        let mut first_bytes = [false; 256];
+        for name in names {
+            let local = name.rsplit_once(':').map_or(name, |(_, local)| local);
+            let Some(&b0) = local.as_bytes().first() else {
+                continue;
+            };
+            if !locals.contains(&local) {
+                locals.push(local);
+                first_bytes[b0 as usize] = true;
+            }
+        }
+        Self {
+            locals,
+            first_bytes,
+        }
+    }
+
+    /// `true` if no name is registered (only `xml:id` can match).
+    pub fn is_empty(&self) -> bool {
+        self.locals.is_empty()
+    }
+
+    /// Does an attribute with this local name count as an ID attribute?
+    #[inline]
+    pub fn matches_local(&self, local: &str) -> bool {
+        match local.as_bytes().first() {
+            Some(&b0) => self.first_bytes[b0 as usize] && self.locals.contains(&local),
+            None => false,
+        }
+    }
+
+    /// Does this attribute count as an ID attribute?
+    #[inline]
+    pub fn matches(&self, ns_uri: Option<&str>, local: &str) -> bool {
+        self.matches_local(local) || (local == "id" && ns_uri == Some(Self::XML_NS))
+    }
+}
+
+/// Build the ID value → element map for `doc`.
+///
+/// Fails with `duplicate ID` when one value names two different elements.
+/// The same value repeated on a single element (`Id="a" wsu:Id="a"`) is not
+/// ambiguous and is accepted. With `validate_qnames`, every node name is also
+/// checked with [`validate_node_qnames`] during the same walk.
+pub fn build_id_map_with_matcher(
+    doc: &Document<'_>,
+    matcher: &IdAttrMatcher<'_>,
+    validate_qnames: bool,
+) -> Result<HashMap<String, NodeId>, Error> {
+    let mut map: HashMap<String, NodeId> = HashMap::new();
+    let mut dup: Option<String> = None;
+    for id in doc.descendants(doc.root()) {
+        if validate_qnames {
+            validate_node_qnames(doc, id)?;
+        }
+        if !doc.has_attributes(id) {
+            continue;
+        }
+        doc.for_each_attribute_full(id, |ns_uri, _prefix, local, val| {
+            if dup.is_some() || !matcher.matches(ns_uri, local) {
+                return;
+            }
+            match map.get(val) {
+                Some(&existing) if existing == id => {}
+                Some(_) => dup = Some(val.to_owned()),
+                None => {
+                    map.insert(val.to_owned(), id);
+                }
+            }
+        });
+        if let Some(val) = dup {
+            return Err(Error::XmlStructure(format!("duplicate ID: {val}")));
+        }
+    }
+    Ok(map)
+}
+
 /// An owned XML document.  Stores the text and pre-computed metadata.
 ///
 /// To work with the parsed tree, call [`XmlDocument::parse_doc`] which
@@ -112,6 +217,10 @@ impl XmlDocument {
     }
 
     /// Register additional ID attribute names (e.g., `"wsu:Id"`).
+    ///
+    /// Only the local part is significant: `"wsu:Id"` and `"Id"` both make
+    /// every attribute whose local name is `Id` an ID attribute. See
+    /// [`IdAttrMatcher`].
     pub fn add_id_attr(&mut self, name: &str) {
         self.extra_id_attrs.push(name.to_owned());
     }
@@ -127,39 +236,19 @@ impl XmlDocument {
 
     /// Build the ID → NodeId mapping for a parsed document using the default
     /// ID attributes (`Id`, `ID`, `id`) plus `extra_id_attrs`.
+    ///
+    /// Attributes are matched by local name regardless of prefix, and `xml:id`
+    /// is always included; see [`IdAttrMatcher`].
     pub fn build_id_map_with_extra(
         doc: &Document<'_>,
         extra_id_attrs: &[String],
     ) -> Result<HashMap<String, NodeId>, Error> {
-        let mut map = HashMap::new();
-        let mut dup: Option<String> = None;
-        for id in doc.descendants(doc.root()) {
-            if !doc.has_attributes(id) {
-                continue;
-            }
-            doc.for_each_attribute_full(id, |_ns, prefix, local, val| {
-                if dup.is_some() {
-                    return;
-                }
-                let matched = (prefix.is_none()
-                    && (local == "Id" || local == "ID" || local == "id"))
-                    || (!extra_id_attrs.is_empty()
-                        && extra_id_attrs.iter().any(|attr_name| {
-                            match (prefix, attr_name.split_once(':')) {
-                                (Some(p), Some((ap, al))) => p == ap && local == al,
-                                (None, None) => local == attr_name.as_str(),
-                                _ => false,
-                            }
-                        }));
-                if matched && map.insert(val.to_owned(), id).is_some() {
-                    dup = Some(val.to_owned());
-                }
-            });
-            if let Some(val) = dup {
-                return Err(Error::XmlStructure(format!("duplicate ID: {val}")));
-            }
-        }
-        Ok(map)
+        let matcher = IdAttrMatcher::new(
+            ["Id", "ID", "id"]
+                .into_iter()
+                .chain(extra_id_attrs.iter().map(String::as_str)),
+        );
+        build_id_map_with_matcher(doc, &matcher, false)
     }
 
     /// Build the ID → NodeId mapping using the default ID attributes (`Id`, `ID`, `id`).
@@ -296,5 +385,59 @@ mod tests {
             msg.contains("duplicate ID: dup"),
             "error should name the duplicated value, got: {msg}"
         );
+    }
+
+    /// Regression (differential review 2026-12-09, finding 1): a prefixed
+    /// attribute whose local name is a default ID name is an ID attribute even
+    /// when nothing is registered, so it collides with an unprefixed one.
+    #[test]
+    fn build_id_map_treats_prefixed_default_names_as_ids() {
+        let xml = r#"<root xmlns:wsu="urn:wsu" Id="a"><x wsu:Id="a"/></root>"#;
+        let xdoc = XmlDocument::parse(xml.into()).expect("valid XML");
+        let doc = xdoc.parse_doc().expect("parse document");
+        let msg = duplicate_error_message(xdoc.build_id_map(&doc));
+        assert!(msg.contains("duplicate ID: a"), "got: {msg}");
+
+        let xml = r#"<root xmlns:wsu="urn:wsu"><x wsu:Id="b"/><y xml:id="c"/></root>"#;
+        let xdoc = XmlDocument::parse(xml.into()).expect("valid XML");
+        let doc = xdoc.parse_doc().expect("parse document");
+        let id_map = xdoc.build_id_map(&doc).expect("unique IDs");
+        assert!(
+            id_map.contains_key("b"),
+            "wsu:Id must be indexed by default"
+        );
+        assert!(id_map.contains_key("c"), "xml:id must be indexed");
+    }
+
+    /// A qualified registration matches on the local name, so the prefix a
+    /// document happens to use for the namespace does not matter.
+    #[test]
+    fn build_id_map_qualified_registration_ignores_document_prefix() {
+        let xml = r#"<root xmlns:u="urn:wsu"><x u:Ref="b"/><y Ref="c"/></root>"#;
+        let mut xdoc = XmlDocument::parse(xml.into()).expect("valid XML");
+        xdoc.add_id_attr("wsu:Ref");
+        let doc = xdoc.parse_doc().expect("parse document");
+        let id_map = xdoc.build_id_map(&doc).expect("unique IDs");
+        assert!(id_map.contains_key("b"));
+        assert!(id_map.contains_key("c"));
+    }
+
+    /// One value repeated on a single element names one element and is not a
+    /// duplicate; the same value on a second element is.
+    #[test]
+    fn build_id_map_allows_same_value_on_one_element_only() {
+        let xml = r#"<root xmlns:wsu="urn:wsu"><x Id="a" wsu:Id="a"/></root>"#;
+        let xdoc = XmlDocument::parse(xml.into()).expect("valid XML");
+        let doc = xdoc.parse_doc().expect("parse document");
+        let id_map = xdoc
+            .build_id_map(&doc)
+            .expect("same element is unambiguous");
+        assert_eq!(id_map.len(), 1);
+
+        let xml = r#"<root xmlns:wsu="urn:wsu"><x Id="a" wsu:Id="a"/><y ID="a"/></root>"#;
+        let xdoc = XmlDocument::parse(xml.into()).expect("valid XML");
+        let doc = xdoc.parse_doc().expect("parse document");
+        let msg = duplicate_error_message(xdoc.build_id_map(&doc));
+        assert!(msg.contains("duplicate ID: a"), "got: {msg}");
     }
 }

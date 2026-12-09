@@ -176,6 +176,11 @@ impl DsigContext {
     }
 
     /// Add an ID attribute name to register during processing.
+    ///
+    /// ID attributes are matched by local name whatever their prefix, so only
+    /// the local part of `name` is significant: `"wsu:Id"` and `"Id"` are
+    /// equivalent. The defaults (`Id`, `ID`, `id`, `AssertionID`, `xml:id`)
+    /// need no registration. See ADR 0014.
     pub fn add_id_attr(&mut self, name: &str) {
         self.id_attrs.push(name.to_owned());
     }

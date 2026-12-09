@@ -24,9 +24,42 @@
   `bergshamra-xml` zero-materialization `NodeSet` / `XmlDocument::build_id_map`,
   and `sign_owned` document reuse.
 
+### Security
+
+- ID attributes are matched by local name whatever their prefix, on the DOM
+  and streaming paths alike, so `wsu:Id`, `saml:ID` and similar count as ID
+  attributes without registration, as they did through 0.12.2. A document with
+  `Id="a"` on one element and `wsu:Id="a"` on another is rejected as
+  `duplicate ID`, and `URI="#b"` resolves to an element whose only ID
+  attribute is `wsu:Id="b"`. See
+  `docs/adr/0014-id-attributes-match-by-local-name.md`.
+- The streaming canonicalizer's repeated-`xmlns` check is linear in the number
+  of declarations on a start tag. A 1.15 MB document with 64,000 declarations
+  on one element previously cost about 10 s of CPU in `verify()` before the
+  signature was checked; it now costs about 50 ms. Documents that take the DOM
+  path are still subject to quadratic attribute handling in the parser. See
+  `docs/adr/0015-linear-namespace-declaration-check-in-streaming-c14n.md`.
+
 ### Changed
 
 - Update Uppsala to 0.12.2, Kryptering to 0.8.1, and `tsp-ltv` to 0.7.1.
+- `add_id_attr` (`DsigContext` and `XmlDocument`) uses only the local part of
+  a qualified name: `"wsu:Id"` and `"Id"` are equivalent, and the prefix a
+  document binds to the namespace does not matter.
+- One ID value repeated on a single element (`Id="a" wsu:Id="a"`) is accepted;
+  the same value on two elements remains an error.
+- `XmlDocument::build_id_map` indexes `xml:id`.
+- Add `bergshamra_xml::document::IdAttrMatcher` and
+  `build_id_map_with_matcher`, the single implementation of the ID attribute
+  rule.
+
+### Fixed
+
+- `sign_enveloped_xml` and `build_enveloped_signature_from_digest` fill empty
+  `<ds:KeyValue/>`, `<dsig11:DEREncodedKeyValue/>` and `EncryptedKey`
+  placeholders in a caller-supplied `KeyInfo`. Previously only the DOM
+  fallback did, so whether the output carried the public key depended on
+  whether the payload was eligible for streaming.
 
 ## 0.12.2 [2026-12-03]
 
