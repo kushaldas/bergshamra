@@ -46,6 +46,9 @@ jobs:
       - name: cargo clippy (default)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: cargo clippy (CLI)
+        run: cargo clippy --locked -p bergshamra --features cli --all-targets -- -D warnings
+
       - name: cargo clippy (RustCrypto complete)
         run: cargo clippy --locked --workspace --no-default-features --features rustcrypto,legacy-algorithms,post-quantum,pkcs11 --all-targets -- -D warnings
 
@@ -58,6 +61,9 @@ jobs:
       # `tests/` as an integration harness, not a cargo test.
       - name: cargo test (default)
         run: cargo test --locked --workspace --lib
+
+      - name: cargo test (CLI)
+        run: cargo test --locked -p bergshamra --features cli --bin bergshamra --test dsig_debug
 
       - name: cargo test (RustCrypto complete)
         run: cargo test --locked --workspace --no-default-features --features rustcrypto,legacy-algorithms,post-quantum,pkcs11 --lib
@@ -76,6 +82,14 @@ jobs:
 
       - name: cargo test trusted_key_set (AWS-LC)
         run: cargo test --locked -p bergshamra-dsig --no-default-features --features aws-lc,legacy-algorithms,pkcs11 --test trusted_key_set
+
+      - name: Default workspace excludes Clap
+        run: |
+          cargo tree --locked --workspace -e normal --prefix none > /tmp/bergshamra-default-tree.txt
+          if rg '^clap(_[a-z]+)? v' /tmp/bergshamra-default-tree.txt; then
+            echo "::error::default library build unexpectedly includes clap"
+            exit 1
+          fi
 
       - name: AWS-LC excludes RustCrypto primitives
         run: |
@@ -112,8 +126,10 @@ jobs:
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable branch
         with:
           toolchain: 1.88.0
-      - name: Check default workspace at MSRV
-        run: cargo check --locked --workspace
+      - name: Check default workspace and CLI at MSRV
+        run: |
+          cargo check --locked --workspace
+          cargo check --locked -p bergshamra --features cli
 
   xmlsec-interop:
     name: xmlsec interoperability (default RustCrypto)

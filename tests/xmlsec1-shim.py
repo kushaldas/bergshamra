@@ -485,7 +485,7 @@ def main():
     except FileNotFoundError:
         print(f"xmlsec1-shim: bergshamra not found at {BERGSHAMRA}", file=sys.stderr)
         print(
-            "Set BERGSHAMRA env var or build with: cargo build --release",
+            "Set BERGSHAMRA env var or build with: cargo build --release --features cli",
             file=sys.stderr,
         )
         sys.exit(1)

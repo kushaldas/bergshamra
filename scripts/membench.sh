@@ -20,7 +20,7 @@ OUT="${MEMBENCH_DIR:-$ROOT/target/membench}"
 TIME_BIN="/usr/bin/time"
 
 if [[ ! -x "$BIN" ]]; then
-    echo "error: $BIN not found — build it first: cargo build --release" >&2
+    echo "error: $BIN not found — build it first: cargo build --release --features cli" >&2
     exit 1
 fi
 if [[ ! -f "$KEY" ]]; then
