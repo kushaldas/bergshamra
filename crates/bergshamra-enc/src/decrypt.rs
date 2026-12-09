@@ -1374,8 +1374,7 @@ fn replace_encrypted_data_bytes(
         // Normalize XML line endings per XML spec section 2.11:
         // CRLF -> LF, standalone CR -> LF
         let normalized = normalize_line_endings(plaintext);
-        let normalized = normalize_empty_elements(&normalized);
-        normalize_self_closing_space(&normalized)
+        normalize_empty_elements(&normalized)
     } else {
         plaintext.to_vec()
     };
@@ -1411,9 +1410,7 @@ fn replace_encrypted_data_bytes(
 
     // Normalize the surrounding document: the encrypted XML may have " />"
     // where the original had "/>" and "<tag></tag>" where the original had "<tag/>".
-    result = normalize_empty_elements(&result);
-    result = normalize_self_closing_space(&result);
-    Ok(result)
+    Ok(normalize_empty_elements(&result))
 }
 
 /// Normalize XML line endings per XML spec section 2.11.
@@ -1436,131 +1433,56 @@ fn normalize_line_endings(data: &[u8]) -> Vec<u8> {
     result
 }
 
-/// Normalize empty XML elements from `<tag ...></tag>` to `<tag .../>` form.
-/// This matches xmlsec1/libxml2 re-serialization behavior.
+/// Write each empty element as `<tag .../>`, the form xmlsec1/libxml2
+/// serializes: `<tag ...></tag>` and `<tag ... />` both become `<tag .../>`.
+///
+/// Only those tags change. Text, attribute values, CDATA sections, comments
+/// and processing instructions are copied byte for byte. Data that uppsala
+/// does not parse as an XML document is returned unchanged.
 fn normalize_empty_elements(data: &[u8]) -> Vec<u8> {
-    let s = match std::str::from_utf8(data) {
-        Ok(s) => s,
-        Err(_) => return data.to_vec(),
+    let Ok(xml) = std::str::from_utf8(data) else {
+        return data.to_vec();
     };
+    let mut parser = uppsala::PullParser::with_namespace_aware(xml, false);
+    let mut result = Vec::with_capacity(data.len());
+    let mut copied = 0;
+    let mut open_tag = None;
 
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut result = Vec::with_capacity(len);
-    let mut i = 0;
-
-    while i < len {
-        // Look for '>' immediately followed by '</' (empty element pattern)
-        if bytes[i] == b'>' && i + 2 < len && bytes[i + 1] == b'<' && bytes[i + 2] == b'/' {
-            // Find the end of the closing tag
-            let mut close_end = i + 3;
-            while close_end < len && bytes[close_end] != b'>' {
-                close_end += 1;
-            }
-            if close_end < len {
-                let close_name = &s[i + 3..close_end];
-                if !close_name.is_empty()
-                    && !close_name
-                        .bytes()
-                        .any(|b| b == b' ' || b == b'<' || b == b'>')
-                {
-                    // Scan backwards to find the matching opening '<'
-                    let mut open_start = i;
-                    while open_start > 0 && bytes[open_start - 1] != b'<' {
-                        open_start -= 1;
-                    }
-                    open_start = open_start.saturating_sub(1);
-                    if open_start < i
-                        && bytes[open_start] == b'<'
-                        && bytes[open_start + 1] != b'/'
-                        && bytes[open_start + 1] != b'!'
-                        && bytes[open_start + 1] != b'?'
-                    {
-                        // Extract opening tag name
-                        let mut name_end = open_start + 1;
-                        while name_end < i
-                            && bytes[name_end] != b' '
-                            && bytes[name_end] != b'\t'
-                            && bytes[name_end] != b'\n'
-                            && bytes[name_end] != b'\r'
-                            && bytes[name_end] != b'>'
-                        {
-                            name_end += 1;
-                        }
-                        let open_name = &s[open_start + 1..name_end];
-
-                        if open_name == close_name {
-                            // Match! Replace '></tag>' with '/>'
-                            result.push(b'/');
-                            result.push(b'>');
-                            i = close_end + 1;
-                            continue;
-                        }
-                    }
+    loop {
+        match parser.next_event() {
+            Ok(Some(uppsala::PullEvent::StartElement {
+                byte_start,
+                byte_end,
+                ..
+            })) => open_tag = Some(byte_start..byte_end),
+            Ok(Some(uppsala::PullEvent::EndElement {
+                byte_start,
+                byte_end,
+                ..
+            })) => {
+                let Some(tag) = open_tag.take() else {
+                    continue;
+                };
+                let self_closing = byte_start == tag.start;
+                let end_tag_follows = byte_start == tag.end;
+                if !self_closing && !end_tag_follows {
+                    continue;
                 }
+                let name_and_attributes = xml[tag.clone()]
+                    .trim_end_matches(['/', '>'])
+                    .trim_end_matches([' ', '\t', '\r', '\n']);
+                result.extend_from_slice(&data[copied..tag.start]);
+                result.extend_from_slice(name_and_attributes.as_bytes());
+                result.extend_from_slice(b"/>");
+                copied = byte_end;
             }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => return data.to_vec(),
         }
-
-        result.push(bytes[i]);
-        i += 1;
     }
 
-    result
-}
-
-/// Remove spaces before `/>` in self-closing tags.
-/// Matches xmlsec1/libxml2 which serializes `<tag />` as `<tag/>`.
-fn normalize_self_closing_space(data: &[u8]) -> Vec<u8> {
-    let s = match std::str::from_utf8(data) {
-        Ok(s) => s,
-        Err(_) => return data.to_vec(),
-    };
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut result = Vec::with_capacity(len);
-    let mut in_tag = false;
-    let mut in_attr_dq = false; // inside double-quoted attribute value
-    let mut in_attr_sq = false; // inside single-quoted attribute value
-    let mut i = 0;
-
-    while i < len {
-        if in_attr_dq {
-            if bytes[i] == b'"' {
-                in_attr_dq = false;
-            }
-            result.push(bytes[i]);
-        } else if in_attr_sq {
-            if bytes[i] == b'\'' {
-                in_attr_sq = false;
-            }
-            result.push(bytes[i]);
-        } else if in_tag {
-            if bytes[i] == b'"' {
-                in_attr_dq = true;
-                result.push(bytes[i]);
-            } else if bytes[i] == b'\'' {
-                in_attr_sq = true;
-                result.push(bytes[i]);
-            } else if bytes[i] == b'>' {
-                in_tag = false;
-                result.push(bytes[i]);
-            } else if bytes[i] == b' '
-                && i + 2 < len
-                && bytes[i + 1] == b'/'
-                && bytes[i + 2] == b'>'
-            {
-                // Skip the space before "/>"
-            } else {
-                result.push(bytes[i]);
-            }
-        } else {
-            if bytes[i] == b'<' {
-                in_tag = true;
-            }
-            result.push(bytes[i]);
-        }
-        i += 1;
-    }
+    result.extend_from_slice(&data[copied..]);
     result
 }
 
@@ -1819,5 +1741,60 @@ mod tests {
         assert!(err
             .to_string()
             .contains("PBKDF2 IterationCount 4097 exceeds configured maximum 4096"));
+    }
+
+    /// Encrypt `plaintext` as an `EncryptedData` element, put it at `{ENC}`
+    /// in `host`, and return what `decrypt` makes of that document.
+    fn encrypt_and_decrypt(host: &str, plaintext: &str) -> String {
+        let mut keys = bergshamra_keys::KeysManager::new();
+        keys.add_key(bergshamra_keys::Key::new(
+            bergshamra_keys::KeyData::from_symmetric_bytes(
+                kryptering::KeyAlgorithm::Aes,
+                &[0x42; 32],
+            )
+            .unwrap(),
+            bergshamra_keys::KeyUsage::Any,
+        ));
+        let ctx = EncContext::new(keys);
+        let template = format!(
+            r#"<xenc:EncryptedData xmlns:xenc="{enc}" Type="{element}"><xenc:EncryptionMethod Algorithm="{aes}"/><xenc:CipherData><xenc:CipherValue/></xenc:CipherData></xenc:EncryptedData>"#,
+            enc = ns::ENC,
+            element = ns::ENC_TYPE_ELEMENT,
+            aes = algorithm::AES256_CBC,
+        );
+        let encrypted = crate::encrypt::encrypt(&ctx, &template, plaintext.as_bytes()).unwrap();
+        decrypt(&ctx, &host.replace("{ENC}", &encrypted)).unwrap()
+    }
+
+    /// Decryption returns the character data it decrypted (XML Encryption
+    /// 1.1 §4.5.2; XML 1.0 §2.4, §2.7) and writes empty elements as `<a/>`,
+    /// like the xmlsec1 output in the interop vectors.
+    #[test]
+    fn decrypt_keeps_character_data_and_collapses_empty_elements() {
+        let cases = [
+            ("<v><![CDATA[<b></b>]]></v>", "<v><![CDATA[<b></b>]]></v>"),
+            ("<v><![CDATA[<b />]]></v>", "<v><![CDATA[<b />]]></v>"),
+            ("<v><!-- <b></b> --></v>", "<v><!-- <b></b> --></v>"),
+            ("<v>alice></v>", "<v>alice></v>"),
+            ("<g><g x='1'/></g>", "<g><g x='1'/></g>"),
+            (r#"<v><b x="1"></b><c /></v>"#, r#"<v><b x="1"/><c/></v>"#),
+        ];
+        for (plaintext, expected) in cases {
+            assert_eq!(
+                encrypt_and_decrypt("{ENC}", plaintext),
+                format!("<?xml version=\"1.0\"?>\n{expected}\n"),
+                "plaintext {plaintext:?}"
+            );
+        }
+    }
+
+    /// The document around `EncryptedData` was never encrypted, so its
+    /// character data comes back as it was.
+    #[test]
+    fn decrypt_keeps_character_data_outside_encrypted_data() {
+        assert_eq!(
+            encrypt_and_decrypt("<doc><note>alice></note>{ENC}</doc>", "<x/>"),
+            "<doc><note>alice></note><x/></doc>"
+        );
     }
 }
