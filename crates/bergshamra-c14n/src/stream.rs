@@ -1103,6 +1103,64 @@ fn is_xml_char(code: u32) -> bool {
     matches!(code, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
 }
 
+/// Fast byte-level XML 1.0 §2.2 `Char` validator for valid UTF-8 strings.
+///
+/// Because `xml: &str` is already valid UTF-8 (so surrogates U+D800..=U+DFFF
+/// cannot appear), the only forbidden characters are:
+/// - ASCII control bytes `< 0x20` other than `\t` (0x09), `\n` (0x0A), `\r` (0x0D)
+/// - `U+FFFE` (`[0xEF, 0xBF, 0xBE]`) and `U+FFFF` (`[0xEF, 0xBF, 0xBF]`)
+///
+/// `0xEF` can only appear as a 3-byte UTF-8 lead byte (never a continuation byte),
+/// so scanning 64-byte chunks with a branchless reduction lets LLVM auto-vectorize
+/// without per-character UTF-8 decoding.
+fn all_xml_chars(xml: &str) -> bool {
+    let bytes = xml.as_bytes();
+    let mut offset = 0;
+
+    for chunk in bytes.chunks_exact(64) {
+        let mut suspect = 0u8;
+        for &b in chunk {
+            let ctrl = u8::from(b < 0x20)
+                & u8::from(b != b'\t')
+                & u8::from(b != b'\n')
+                & u8::from(b != b'\r');
+            suspect |= ctrl | u8::from(b == 0xEF);
+        }
+        if suspect != 0 {
+            for (i, &b) in chunk.iter().enumerate() {
+                if b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r' {
+                    return false;
+                }
+                if b == 0xEF {
+                    let pos = offset + i;
+                    if bytes.get(pos + 1) == Some(&0xBF)
+                        && matches!(bytes.get(pos + 2), Some(&0xBE | &0xBF))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        offset += 64;
+    }
+
+    for (i, &b) in bytes[offset..].iter().enumerate() {
+        if b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r' {
+            return false;
+        }
+        if b == 0xEF {
+            let pos = offset + i;
+            if bytes.get(pos + 1) == Some(&0xBF)
+                && matches!(bytes.get(pos + 2), Some(&0xBE | &0xBF))
+            {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
 /// Find `-->` starting at `pos` (after `<!--`). Rejects `--` inside comment
 /// and `--->` per XML 1.0 §2.5.
 fn find_comment_end(bytes: &[u8], pos: usize) -> Option<usize> {
@@ -2113,7 +2171,7 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
 ) -> Result<Option<StreamInfo>, Error> {
     // XML 1.0 Char applies even to discarded comments and skipped byte ranges.
     // Check literal characters before the sequential or parallel scanner emits bytes.
-    if !xml.chars().all(|ch| is_xml_char(ch as u32)) {
+    if !all_xml_chars(xml) {
         return Err(Error::XmlParse("forbidden XML character".into()));
     }
     let is_exclusive = match opts.mode {
@@ -3357,6 +3415,42 @@ mod tests {
                 !matches!(res, Ok(Some(_))),
                 "repeated namespace declaration must not be accepted"
             );
+        }
+    }
+
+    #[test]
+    fn all_xml_chars_matches_scalar_for_every_unicode_scalar_value() {
+        let mut buf = [0u8; 4];
+        for cp in 0u32..=0x10FFFF {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let s = ch.encode_utf8(&mut buf);
+            assert_eq!(all_xml_chars(s), is_xml_char(cp), "mismatch at U+{cp:04X}");
+        }
+    }
+
+    #[test]
+    fn all_xml_chars_handles_chunk_boundaries_and_bom() {
+        // UTF-8 BOM (U+FEFF = EF BB BF) is a valid XML Char at any offset.
+        for pad in [0, 61, 62, 63, 64, 65, 127] {
+            let mut s = "a".repeat(pad);
+            s.push('\u{FEFF}');
+            s.push_str("<r>\t\n\r\u{FFFD}\u{10000}\u{10FFFF}</r>");
+            assert!(all_xml_chars(&s), "valid string failed at pad={pad}");
+
+            for bad in [
+                '\u{0000}', '\u{0008}', '\u{000B}', '\u{000C}', '\u{001F}', '\u{FFFE}', '\u{FFFF}',
+            ] {
+                let mut invalid = "a".repeat(pad);
+                invalid.push(bad);
+                invalid.push_str("tail");
+                assert!(
+                    !all_xml_chars(&invalid),
+                    "forbidden U+{:04X} accepted at pad={pad}",
+                    bad as u32
+                );
+            }
         }
     }
 }
