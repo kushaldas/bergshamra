@@ -1363,6 +1363,15 @@ mod tests {
     }
 
     #[test]
+    fn prefixed_undeclaration_is_rejected_before_canonicalization() {
+        // Namespaces in XML 1.0 §3 forbids an empty value in a prefixed
+        // namespace declaration. uppsala rejects it, so C14N never sees
+        // `xmlns:p=""`.
+        let xml = r#"<a xmlns:p="urn:x"><b xmlns:p=""><c xmlns:p="urn:x"/></b></a>"#;
+        assert!(uppsala::parse(xml).is_err());
+    }
+
+    #[test]
     fn find_attr_prefix_maps_empty_prefix_to_none() {
         let attr = |uri: Option<&'static str>, prefix: Option<&'static str>| uppsala::Attribute {
             name: uppsala::QName {
@@ -1393,6 +1402,24 @@ mod tests {
         }
         .render();
         assert_eq!(rendered, " local=\"v\"");
+    }
+
+    #[test]
+    fn literal_whitespace_in_attributes_and_cdata_line_ends_are_normalized() {
+        // XML 1.0 §3.3.3 reads a literal tab, line feed, or carriage return in an
+        // attribute value as a space, and a character reference as its
+        // character. §2.11 reads CRLF and a lone CR as a line feed.
+        for (xml, expected) in [
+            ("<a x=\"p\tq\"/>", "<a x=\"p q\"></a>"),
+            ("<a x=\"p\r\nq\"/>", "<a x=\"p q\"></a>"),
+            ("<a x=\"p&#x9;q\"/>", "<a x=\"p&#x9;q\"></a>"),
+            ("<a><![CDATA[p\r\nq]]></a>", "<a>p\nq</a>"),
+            ("<a><![CDATA[p\rq]]></a>", "<a>p\nq</a>"),
+        ] {
+            let doc = uppsala::parse(xml).unwrap();
+            let result = canonicalize(&doc, false, None).unwrap();
+            assert_eq!(String::from_utf8(result).unwrap(), expected, "{xml:?}");
+        }
     }
 
     #[test]
