@@ -154,7 +154,7 @@ Provider checks use separate feature sets (the workspace deliberately rejects
 - `cargo test --locked -p bergshamra --features cli --bin bergshamra --test dsig_debug`: 8 passed (7 CLI unit tests + 1 CLI integration test), 0 failed.
 - `cargo test --locked --workspace --no-default-features --features aws-lc,legacy-algorithms,pkcs11 --lib`: 262 passed, 0 failed.
 - `cargo test --locked -p bergshamra-dsig --test trusted_key_set`: 17 passed (default) and 17 passed (AWS-LC).
-- `cargo clippy --locked` across default, CLI, RustCrypto complete, and AWS-LC feature sets: zero new warnings (only pre-existing `clippy::chunks_exact_to_as_chunks` in `crates/bergshamra-c14n/src/stream.rs:1120` on Rust 1.98).
+- `cargo clippy --locked` with `-D warnings`: clean across default, CLI, RustCrypto complete, and AWS-LC feature sets.
 - `cargo doc --locked --workspace --no-default-features --features rustcrypto,legacy-algorithms,post-quantum,pkcs11 --no-deps` with `RUSTDOCFLAGS="-D warnings"`: passed.
 - `cargo +1.88.0 check --locked --workspace` and `cargo +1.88.0 check --locked -p bergshamra --features cli`: passed.
 - `cargo fmt --all -- --check`: passed.

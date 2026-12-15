@@ -1117,7 +1117,9 @@ fn all_xml_chars(xml: &str) -> bool {
     let bytes = xml.as_bytes();
     let mut offset = 0;
 
-    for chunk in bytes.chunks_exact(64) {
+    let (chunks, remainder) = bytes.as_chunks::<64>();
+
+    for chunk in chunks {
         let mut suspect = 0u8;
         for &b in chunk {
             let ctrl = u8::from(b < 0x20)
@@ -1144,7 +1146,7 @@ fn all_xml_chars(xml: &str) -> bool {
         offset += 64;
     }
 
-    for (i, &b) in bytes[offset..].iter().enumerate() {
+    for (i, &b) in remainder.iter().enumerate() {
         if b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r' {
             return false;
         }
