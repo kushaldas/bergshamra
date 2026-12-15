@@ -46,7 +46,7 @@ edition = "2021"
 license = "BSD-2-Clause"
 repository = "https://github.com/kushaldas/bergshamra"
 readme = "README.md"
-rust-version = "1.88"
+rust-version = "1.89"
 
 [workspace.dependencies]
 # Internal crates
@@ -65,7 +65,7 @@ uppsala = "0.12.3"
 
 # Cryptography (RustCrypto ecosystem; primitive implementations live in kryptering)
 rsa = "0.10"
-ecdsa = "0.17"
+ecdsa = "0.17.1"
 dsa = { version = "0.7", features = ["hazmat"] }
 ml-dsa = { version = "0.1.2", features = ["pkcs8", "rand_core"] }
 slh-dsa = "0.2"
@@ -73,7 +73,7 @@ getrandom = { version = "0.4", features = ["sys_rng"] }
 const-oid-pq = { package = "const-oid", version = "0.10.3", features = ["db"] }
 p256 = { version = "0.14", features = ["ecdh"] }
 p384 = { version = "0.14", features = ["ecdh"] }
-p521 = { version = "0.14", features = ["ecdh", "pkcs8"] }
+p521 = { version = "0.14.1", features = ["ecdh", "pkcs8"] }
 ed25519-dalek = { version = "3", features = ["pkcs8", "rand_core"] }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 zeroize = "1.8"
@@ -102,7 +102,7 @@ memchr = "2"
 criterion = "0.8.2"
 
 # Shared crypto backend
-kryptering = { version = "0.8.2", default-features = false }
+kryptering = { version = "0.8.3", default-features = false }
 
 # Shared trust/validation infrastructure
 tsp-ltv = { version = "0.7.2", default-features = false }

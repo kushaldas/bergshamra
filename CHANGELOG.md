@@ -49,7 +49,9 @@
 
 ### Changed
 
-- Update Uppsala to 0.12.3, Kryptering to 0.8.2, and `tsp-ltv` to 0.7.2.
+- Update Uppsala to 0.12.3, Kryptering to 0.8.3 (fixing RustCrypto ECDSA
+  P-521 signing/verification with `ecdsa 0.17.1` / `p521 0.14.1`), and
+  `tsp-ltv` to 0.7.2, raising the workspace MSRV to Rust 1.89.
 - `add_id_attr` (`DsigContext` and `XmlDocument`) uses only the local part of
   a qualified name: `"wsu:Id"` and `"Id"` are equivalent, and the prefix a
   document binds to the namespace does not matter.
