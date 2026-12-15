@@ -1,6 +1,53 @@
 # Dependency ecosystem status
 
-Last reviewed: 2026-12-09. The workspace continues to require Rust 1.88.
+Last reviewed: 2026-12-15. The workspace requires Rust 1.89.
+
+## Kryptering 0.8.3 and Rust 1.89 MSRV (2026-12-15)
+
+| Direct dependency | Previous version | Updated version | Notes |
+| --- | --- | --- | --- |
+| `kryptering` | `0.8.2` | `0.8.3` | Published crates.io release; fixes RustCrypto ECDSA P-521 signing/verification with `ecdsa 0.17.1` / `p521 0.14.1` and raises MSRV to Rust 1.89 |
+| `ecdsa` | `0.17` | `0.17.1` | Raise floor past yanked `0.17.0` |
+| `p521` | `0.14` | `0.14.1` | Match `kryptering 0.8.3` |
+
+Raising the workspace MSRV to Rust 1.89 unblocked the three Rust 1.89–requiring transitive crates in `Cargo.lock`:
+
+```text
+aes              0.9.2 -> 0.9.4
+keccak           0.2.2 -> 0.2.3
+kryptering       0.8.2 -> 0.8.3
+ml-kem           0.3.7 -> 0.3.8
+```
+
+`cargo audit --deny warnings` passes with zero vulnerabilities, zero warnings, empty ignore list, and 267 resolved packages against the RustSec advisory database (2026-12-15; 1,650 advisories).
+
+## Uppsala 0.12.3 and lockfile refresh (2026-12-15)
+
+| Direct dependency | Previous version | Updated version | Notes |
+| --- | --- | --- | --- |
+| `uppsala` | `0.12.2` | `0.12.3` | Published crates.io release |
+
+`cargo update` also rolled forward 13 additional Rust 1.88–compatible lockfile entries and dropped `fs_extra 1.3.0`:
+
+```text
+autocfg          1.5.1  -> 1.5.2
+aws-lc-fips-sys  0.14.4 -> 0.14.5
+aws-lc-rs        1.19.0 -> 1.20.0
+aws-lc-sys       0.47.0 -> 0.48.0
+cc               1.13.0 -> 1.14.0
+cpufeatures      0.3.1  -> 0.3.2
+ecdsa            0.17.0 -> 0.17.1
+find-msvc-tools  0.1.17 -> 0.1.18
+fs_extra         1.3.0  -> (removed)
+hybrid-array     0.4.15 -> 0.4.16
+ml-dsa           0.1.2  -> 0.1.3
+module-lattice   0.2.6  -> 0.2.7
+p521             0.14.0 -> 0.14.1
+rustls           0.23.48 -> 0.23.49
+uppsala          0.12.2 -> 0.12.3
+```
+
+`cargo audit --deny warnings` passes with zero vulnerabilities, zero warnings, empty ignore list, and 267 resolved packages against the RustSec advisory database (2026-12-15; 1,650 advisories).
 
 ## CLI isolation and dev-dependency cleanup (2026-12-09)
 
@@ -97,13 +144,12 @@ upstream coupling or MSRV:
 | `x509-cert` | `0.2.5` | `0.3.1` | Blocked by `tsp-ltv 0.7.2`, which pins `x509-cert = "0.2"` and exchanges `Certificate` / `CertificateList` types directly with `bergshamra-keys` |
 | `der` | `0.7.10` | `0.8.3` | Blocked by `tsp-ltv 0.7.2` (`der = "0.7"`) and `x509-cert 0.2` |
 | `spki` | `0.7.3` | `0.8.1` | Blocked by `tsp-ltv 0.7.2` (`spki = "0.7"`) and `x509-cert 0.2` |
-| `aes` (transitive) | `0.9.2` | `0.9.4` | `aes 0.9.4` requires Rust 1.89; held at `0.9.2` by `resolver = "3"` to preserve workspace Rust 1.88 MSRV |
 
 Expected transitive duplicates remaining in `Cargo.lock`:
 
 - `const-oid 0.9.6`, `der 0.7.10`, `pem-rfc7468 0.7.0`, `spki 0.7.3` (`tsp-ltv 0.7.2` / `x509-cert 0.2.5` / `cms 0.2.3`) alongside `const-oid 0.10.3`, `der 0.8.3`, `pem-rfc7468 1.0.0`, `spki 0.8.1`
 - `rand 0.9.5` / `rand_core 0.9.5` (`num-bigint-dig 0.9.1`) alongside `rand_core 0.10.1`
-- `sha3 0.11.0` (`kryptering 0.8.2`) alongside `sha3 0.12.0` (`ml-kem 0.3.7`)
+- `sha3 0.11.0` (`kryptering 0.8.3`) alongside `sha3 0.12.0` (`ml-kem 0.3.8`)
 - `syn 2.0.119` alongside `syn 3.0.10` (proc-macro crates)
 
 ### Unblock condition for X.509 / DER / SPKI
@@ -115,18 +161,18 @@ in one coordinated commit.
 ## Verification
 
 Provider checks use separate feature sets (the workspace deliberately rejects
-`--all-features`). Completed checks on 2026-12-09:
+`--all-features`). Completed checks on 2026-12-15:
 
-- `cargo audit --deny warnings`: 0 vulnerabilities, 0 warnings, 268 resolved packages.
+- `cargo audit --deny warnings`: 0 vulnerabilities, 0 warnings, 267 resolved packages (1,650 advisories).
 - `cargo tree --locked --workspace -e normal`: verified `clap` is absent from default normal library builds and present under `-p bergshamra --features cli`.
 - `cargo tree --locked --workspace --no-default-features --features aws-lc,legacy-algorithms,pkcs11 -e normal`: verified zero RustCrypto primitive crates and no `clap` in the AWS-LC tree.
-- `cargo test --locked --workspace --lib`: 294 passed, 0 failed.
+- `cargo test --locked --workspace --lib`: 296 passed, 0 failed.
 - `cargo test --locked -p bergshamra --features cli --bin bergshamra --test dsig_debug`: 8 passed (7 CLI unit tests + 1 CLI integration test), 0 failed.
-- `cargo test --locked --workspace --no-default-features --features aws-lc,legacy-algorithms,pkcs11 --lib`: 260 passed, 0 failed.
+- `cargo test --locked --workspace --no-default-features --features aws-lc,legacy-algorithms,pkcs11 --lib`: 262 passed, 0 failed.
 - `cargo test --locked -p bergshamra-dsig --test trusted_key_set`: 17 passed (default) and 17 passed (AWS-LC).
 - `cargo clippy --locked` with `-D warnings`: clean across default, CLI, RustCrypto complete, and AWS-LC feature sets.
 - `cargo doc --locked --workspace --no-default-features --features rustcrypto,legacy-algorithms,post-quantum,pkcs11 --no-deps` with `RUSTDOCFLAGS="-D warnings"`: passed.
-- `cargo +1.88.0 check --locked --workspace` and `cargo +1.88.0 check --locked -p bergshamra --features cli`: passed.
+- `cargo +1.89.0 check --locked --workspace` and `cargo +1.89.0 check --locked -p bergshamra --features cli`: passed.
 - `cargo fmt --all -- --check`: passed.
 
 ## Re-evaluation
