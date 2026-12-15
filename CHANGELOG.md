@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.12.3 [2026-12-09]
+## 0.12.3 [2026-12-15]
 
 ### Performance
 
@@ -20,6 +20,8 @@
 - Add fragment-based enveloped signing/verification helpers
   (`build_enveloped_signature_from_digest`, `plan_enveloped_signature_fragment`,
   `verify_enveloped_signature_with_digest`) for streaming live-DOM bindings.
+- Replace the scalar `xml.chars().all(...)` pre-scan in streaming C14N with a
+  branchless 64-byte chunked UTF-8 XML 1.0 character validator (`all_xml_chars`).
 - Optimize `bergshamra-c14n` DOM fast paths (`PrefixTable`, L1 escape LUTs),
   `bergshamra-xml` zero-materialization `NodeSet` / `XmlDocument::build_id_map`,
   and `sign_owned` document reuse.
@@ -47,7 +49,7 @@
 
 ### Changed
 
-- Update Uppsala to 0.12.2, Kryptering to 0.8.1, and `tsp-ltv` to 0.7.1.
+- Update Uppsala to 0.12.3, Kryptering to 0.8.2, and `tsp-ltv` to 0.7.2.
 - `add_id_attr` (`DsigContext` and `XmlDocument`) uses only the local part of
   a qualified name: `"wsu:Id"` and `"Id"` are equivalent, and the prefix a
   document binds to the namespace does not matter.

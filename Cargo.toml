@@ -61,7 +61,7 @@ bergshamra-enc = { version = "0.12.3", path = "crates/bergshamra-enc", default-f
 bergshamra-pkcs12 = { version = "0.12.3", path = "crates/bergshamra-pkcs12", default-features = false }
 
 # XML parsing
-uppsala = "0.12.2"
+uppsala = "0.12.3"
 
 # Cryptography (RustCrypto ecosystem; primitive implementations live in kryptering)
 rsa = "0.10"
