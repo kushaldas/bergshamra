@@ -2,9 +2,50 @@
 
 //! DSig context — holds keys and configuration for signature operations.
 
+use std::sync::Arc;
+
 use bergshamra_core::Error;
 use bergshamra_keys::KeysManager;
 use kryptering::traits::{Signer, Verifier};
+
+/// Zero-double-indirection adapter allowing a shared `Arc<S>` signer (such as
+/// `Arc<kryptering::pkcs11::PooledPkcs11Signer>`) to be stored in
+/// [`DsigContext::hsm_signer`] without changing the public `Option<Box<dyn Signer>>`
+/// field type.
+///
+/// When `S` is a concrete type (the common case for `Arc<PooledPkcs11Signer>`),
+/// `Box::new(SharedSigner(arc))` stores a single pointer-sized `Arc` and
+/// dispatches directly to `S::sign` in one vtable hop. Because `S: ?Sized`,
+/// this also accepts `Arc<dyn Signer>`.
+struct SharedSigner<S: ?Sized>(Arc<S>);
+
+impl<S: Signer + ?Sized> Signer for SharedSigner<S> {
+    #[inline]
+    fn algorithm(&self) -> kryptering::SignatureAlgorithm {
+        self.0.algorithm()
+    }
+
+    #[inline]
+    fn sign(&self, data: &[u8]) -> kryptering::Result<Vec<u8>> {
+        self.0.sign(data)
+    }
+}
+
+/// Zero-double-indirection adapter allowing a shared `Arc<V>` verifier to be
+/// stored in [`DsigContext::hsm_verifier`] without changing the public field type.
+struct SharedVerifier<V: ?Sized>(Arc<V>);
+
+impl<V: Verifier + ?Sized> Verifier for SharedVerifier<V> {
+    #[inline]
+    fn algorithm(&self) -> kryptering::SignatureAlgorithm {
+        self.0.algorithm()
+    }
+
+    #[inline]
+    fn verify(&self, data: &[u8], signature: &[u8]) -> kryptering::Result<bool> {
+        self.0.verify(data, signature)
+    }
+}
 
 /// Context for XML-DSig operations.
 pub struct DsigContext {
@@ -287,9 +328,90 @@ impl DsigContext {
     /// When set, signing operations bypass the `KeysManager` and delegate
     /// to the provided [`kryptering::Signer`] implementation. Key material
     /// never leaves the HSM.
+    ///
+    /// For high-concurrency or HA HSM deployments, pass a
+    /// `kryptering::pkcs11::PooledPkcs11Signer` (or use
+    /// `with_pooled_hsm_signer` when the `pkcs11` feature is enabled) and share
+    /// `&DsigContext` (e.g. via `Arc<DsigContext>`) across worker threads for
+    /// zero per-request allocation. When each request needs its own
+    /// `DsigContext` (for per-request `url_maps`, `id_attrs`, or `base_dir`),
+    /// construct `Arc<PooledPkcs11Signer>` once at startup and attach clones
+    /// with [`with_shared_hsm_signer`](Self::with_shared_hsm_signer).
     pub fn with_hsm_signer(mut self, signer: Box<dyn kryptering::Signer>) -> Self {
         self.hsm_signer = Some(signer);
         self
+    }
+
+    /// Set a shared HSM-backed signer (builder style).
+    ///
+    /// Accepts any `Arc<S>` where `S: kryptering::Signer + ?Sized + 'static`
+    /// (including concrete `Arc<PooledPkcs11Signer>` and `Arc<dyn Signer>`).
+    /// When `S` is concrete, signing dispatches in a single vtable hop with no
+    /// extra indirection.
+    ///
+    /// Prefer sharing a single `&DsigContext` / `Arc<DsigContext>` across
+    /// threads when context settings are static. Use this method when each
+    /// request requires a distinct `DsigContext` so the underlying pooled
+    /// signer and its pinned HSM key binding are created once at startup
+    /// instead of repeating PKCS#11 object lookups per request.
+    pub fn with_shared_hsm_signer<S>(mut self, signer: Arc<S>) -> Self
+    where
+        S: kryptering::Signer + ?Sized + 'static,
+    {
+        self.hsm_signer = Some(Box::new(SharedSigner(signer)));
+        self
+    }
+
+    /// Bind a [`kryptering::pkcs11::PooledPkcs11Signer`] from `pool` by key
+    /// label and attach it to this context (builder style).
+    ///
+    /// Multiple contexts or signers for different keys on the same token can
+    /// share one [`Pkcs11SessionPool`](kryptering::pkcs11::Pkcs11SessionPool)
+    /// without hitting `CKR_USER_ALREADY_LOGGED_IN`. Sessions open lazily up
+    /// to the pool's configured cap and recover single-flight on HSM failover.
+    ///
+    /// **Performance:** This eagerly resolves the key on the token and pins
+    /// its PKCS#11 key identity (which may perform a sign/verify proof on
+    /// PKCS#11 v2.40 EC/EdDSA keys). Call it **once at startup** and share
+    /// `&DsigContext` across threads, or build `Arc<PooledPkcs11Signer>` once
+    /// and attach it per request via
+    /// [`with_shared_hsm_signer`](Self::with_shared_hsm_signer).
+    ///
+    /// Note that HSM signers do not populate `<ds:X509Data/>` automatically
+    /// from `KeysManager`; supply certificates in the template or via
+    /// [`EnvelopedSignatureOptions::key_info_xml`](crate::sign::EnvelopedSignatureOptions::key_info_xml).
+    #[cfg(all(feature = "pkcs11", not(target_arch = "wasm32")))]
+    pub fn with_pooled_hsm_signer(
+        mut self,
+        pool: &kryptering::pkcs11::Pkcs11SessionPool,
+        key_label: &str,
+        algorithm: kryptering::SignatureAlgorithm,
+    ) -> Result<Self, Error> {
+        let signer = pool
+            .signer(key_label, algorithm)
+            .map_err(crate::map_kryptering_err)?;
+        self.hsm_signer = Some(Box::new(signer));
+        Ok(self)
+    }
+
+    /// Bind a [`kryptering::pkcs11::PooledPkcs11Signer`] from `pool` by both
+    /// `key_label` and `CKA_ID` and attach it to this context (builder style).
+    ///
+    /// See [`with_pooled_hsm_signer`](Self::with_pooled_hsm_signer) for
+    /// startup-caching and performance guidance.
+    #[cfg(all(feature = "pkcs11", not(target_arch = "wasm32")))]
+    pub fn with_pooled_hsm_signer_by_id(
+        mut self,
+        pool: &kryptering::pkcs11::Pkcs11SessionPool,
+        key_label: &str,
+        key_id: &[u8],
+        algorithm: kryptering::SignatureAlgorithm,
+    ) -> Result<Self, Error> {
+        let signer = pool
+            .signer_by_id(key_label, key_id, algorithm)
+            .map_err(crate::map_kryptering_err)?;
+        self.hsm_signer = Some(Box::new(signer));
+        Ok(self)
     }
 
     /// Set an HSM-backed verifier (builder style).
@@ -298,6 +420,19 @@ impl DsigContext {
     /// delegates to the provided [`kryptering::Verifier`] implementation.
     pub fn with_hsm_verifier(mut self, verifier: Box<dyn kryptering::Verifier>) -> Self {
         self.hsm_verifier = Some(verifier);
+        self
+    }
+
+    /// Set a shared HSM-backed verifier (builder style).
+    ///
+    /// Accepts any `Arc<V>` where `V: kryptering::Verifier + ?Sized + 'static`,
+    /// allowing one verifier handle to be shared across per-request
+    /// `DsigContext` instances without extra indirection for concrete types.
+    pub fn with_shared_hsm_verifier<V>(mut self, verifier: Arc<V>) -> Self
+    where
+        V: kryptering::Verifier + ?Sized + 'static,
+    {
+        self.hsm_verifier = Some(Box::new(SharedVerifier(verifier)));
         self
     }
 }
@@ -396,4 +531,98 @@ pub(crate) fn read_existing_relative_file(
     let data = std::fs::read(&canonical_full)
         .map_err(|e| Error::Other(format!("{}: {e}", canonical_full.display())))?;
     Ok(Some(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DsigContext;
+    use bergshamra_keys::KeysManager;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingSigner {
+        alg: kryptering::SignatureAlgorithm,
+        calls: AtomicUsize,
+    }
+
+    impl kryptering::Signer for CountingSigner {
+        fn algorithm(&self) -> kryptering::SignatureAlgorithm {
+            self.alg
+        }
+
+        fn sign(&self, data: &[u8]) -> kryptering::Result<Vec<u8>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(data.to_vec())
+        }
+    }
+
+    struct CountingVerifier {
+        alg: kryptering::SignatureAlgorithm,
+        calls: AtomicUsize,
+    }
+
+    impl kryptering::Verifier for CountingVerifier {
+        fn algorithm(&self) -> kryptering::SignatureAlgorithm {
+            self.alg
+        }
+
+        fn verify(&self, data: &[u8], signature: &[u8]) -> kryptering::Result<bool> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(data == signature)
+        }
+    }
+
+    #[test]
+    fn dsig_context_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<DsigContext>();
+    }
+
+    #[test]
+    fn shared_hsm_signer_and_verifier_accept_concrete_and_trait_arcs() {
+        let alg = kryptering::SignatureAlgorithm::RsaPkcs1v15(kryptering::HashAlgorithm::Sha256);
+        let concrete_signer = Arc::new(CountingSigner {
+            alg,
+            calls: AtomicUsize::new(0),
+        });
+        let concrete_verifier = Arc::new(CountingVerifier {
+            alg,
+            calls: AtomicUsize::new(0),
+        });
+
+        // Concrete Arc<S> path (single vtable hop).
+        let ctx_a = DsigContext::new(KeysManager::new())
+            .with_shared_hsm_signer(Arc::clone(&concrete_signer))
+            .with_shared_hsm_verifier(Arc::clone(&concrete_verifier));
+
+        // Trait-object Arc<dyn Signer> / Arc<dyn Verifier> path.
+        let dyn_signer: Arc<dyn kryptering::Signer> = concrete_signer.clone();
+        let dyn_verifier: Arc<dyn kryptering::Verifier> = concrete_verifier.clone();
+        let ctx_b = DsigContext::new(KeysManager::new())
+            .with_shared_hsm_signer(dyn_signer)
+            .with_shared_hsm_verifier(dyn_verifier);
+
+        // Debug redacts HSM handles and never panics.
+        let dbg = format!("{ctx_a:?}");
+        assert!(dbg.contains("<hsm_signer>"));
+        assert!(dbg.contains("<hsm_verifier>"));
+
+        let sig_a = ctx_a.hsm_signer.as_ref().unwrap().sign(b"msg-a").unwrap();
+        let sig_b = ctx_b.hsm_signer.as_ref().unwrap().sign(b"msg-b").unwrap();
+        assert!(ctx_a
+            .hsm_verifier
+            .as_ref()
+            .unwrap()
+            .verify(b"msg-a", &sig_a)
+            .unwrap());
+        assert!(ctx_b
+            .hsm_verifier
+            .as_ref()
+            .unwrap()
+            .verify(b"msg-b", &sig_b)
+            .unwrap());
+
+        assert_eq!(concrete_signer.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(concrete_verifier.calls.load(Ordering::SeqCst), 2);
+    }
 }

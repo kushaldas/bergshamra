@@ -139,6 +139,12 @@ fn sign_owned_with_target(
             .ok_or_else(|| Error::MissingAttribute("Algorithm on SignatureMethod".into()))?
             .to_owned();
 
+        // Fail fast before reference digest computation and C14N if an injected
+        // HSM signer does not match the template's <SignatureMethod>.
+        if let Some(ref hsm_signer) = ctx.hsm_signer {
+            ensure_hsm_signer_matches(hsm_signer.as_ref(), &sig_method_uri)?;
+        }
+
         // Populate ML-KEM <EncryptedKey><CipherValue> before computing Reference
         // digests so references to #EK or <KeyInfo> cover the ciphertext.
         if ml_kem_hmac_secret.is_none()
@@ -491,25 +497,8 @@ fn sign_owned_with_target(
     // Sign
     let signature = if let Some(ref hsm_signer) = ctx.hsm_signer {
         // HSM signer path — key material stays on the HSM.
-        // The HSM signer already knows its algorithm, so we skip PQ context
-        // extraction and software key lookup. But we MUST cross-check that the
-        // signer's algorithm matches the template's <SignatureMethod> URI:
-        // otherwise the emitted document would declare one algorithm while the
-        // SignatureValue was produced with another, making it self-inconsistent
-        // and likely to fail interop verification.
-        // The comparison is alias-aware: a W3C ML-DSA identifier names the
-        // same algorithm as the xmlsec one, and the document keeps the
-        // identifier the template declared.
-        if !bergshamra_crypto::sign::uri_matches_algorithm(&sig_method_uri, hsm_signer.algorithm())
-        {
-            let signer_uri =
-                bergshamra_crypto::sign::kryptering_algorithm_uri(hsm_signer.algorithm());
-            return Err(Error::UnsupportedAlgorithm(format!(
-                "HSM signer algorithm {:?} (URI {}) does not match the template's SignatureMethod {sig_method_uri}",
-                hsm_signer.algorithm(),
-                signer_uri.unwrap_or("<unmapped>"),
-            )));
-        }
+        // Algorithm compatibility with `sig_method_uri` was already verified
+        // fail-fast before reference digest computation.
         hsm_signer
             .sign(&c14n_signed_info)
             .map_err(crate::map_kryptering_err)?
@@ -749,6 +738,9 @@ pub fn build_enveloped_signature_from_digest(
     options: EnvelopedSignatureOptions<'_>,
 ) -> Result<String, Error> {
     let sig_method = validate_signature_method(options.signature_method)?;
+    if let Some(ref hsm_signer) = ctx.hsm_signer {
+        ensure_hsm_signer_matches(hsm_signer.as_ref(), sig_method)?;
+    }
     let dig_method = validate_digest_method(options.digest_method)?;
     let c14n = validate_c14n_method(options.c14n_method)?;
     let c14n_mode = C14nMode::from_uri(c14n)
@@ -879,15 +871,8 @@ pub fn build_enveloped_signature_from_digest(
     )?;
 
     let signature = if let Some(ref hsm_signer) = ctx.hsm_signer {
-        if !bergshamra_crypto::sign::uri_matches_algorithm(sig_method, hsm_signer.algorithm()) {
-            let signer_uri =
-                bergshamra_crypto::sign::kryptering_algorithm_uri(hsm_signer.algorithm());
-            return Err(Error::UnsupportedAlgorithm(format!(
-                "HSM signer algorithm {:?} (URI {}) does not match the template's SignatureMethod {sig_method}",
-                hsm_signer.algorithm(),
-                signer_uri.unwrap_or("<unmapped>"),
-            )));
-        }
+        // Algorithm compatibility with `sig_method` was already verified
+        // fail-fast at the start of this function.
         hsm_signer
             .sign(&c14n_signed_info)
             .map_err(crate::map_kryptering_err)?
@@ -998,6 +983,10 @@ pub fn sign_enveloped_xml(
     options: EnvelopedSignatureOptions<'_>,
 ) -> Result<String, Error> {
     let sig_method = validate_signature_method(options.signature_method)?;
+    if let Some(ref hsm_signer) = ctx.hsm_signer {
+        // Reject algorithm mismatch before streaming C14N and hashing the payload.
+        ensure_hsm_signer_matches(hsm_signer.as_ref(), sig_method)?;
+    }
     let dig_method = validate_digest_method(options.digest_method)?;
     let c14n = validate_c14n_method(options.c14n_method)?;
     let c14n_mode = C14nMode::from_uri(c14n)
@@ -1203,6 +1192,10 @@ pub fn sign_enveloped_document_with_node(
     options: EnvelopedSignatureOptions<'_>,
 ) -> Result<NodeId, Error> {
     let sig_method = validate_signature_method(options.signature_method)?;
+    if let Some(ref hsm_signer) = ctx.hsm_signer {
+        // Reject algorithm mismatch before mutating `doc` with a Signature node.
+        ensure_hsm_signer_matches(hsm_signer.as_ref(), sig_method)?;
+    }
     let dig_method = validate_digest_method(options.digest_method)?;
     let c14n = validate_c14n_method(options.c14n_method)?;
     let ref_uri = match options.reference_id {
@@ -1378,6 +1371,12 @@ pub fn sign_document_node(
         .ok_or_else(|| Error::MissingAttribute("Algorithm on SignatureMethod".into()))?
         .to_owned();
 
+    // Fail fast before reference digest computation and C14N if an injected
+    // HSM signer does not match the template's <SignatureMethod>.
+    if let Some(ref hsm_signer) = ctx.hsm_signer {
+        ensure_hsm_signer_matches(hsm_signer.as_ref(), &sig_method_uri)?;
+    }
+
     // Populate ML-KEM <EncryptedKey><CipherValue> before computing Reference
     // digests so templates referencing #EK or its <KeyInfo> ancestor cover the
     // encapsulation ciphertext.
@@ -1451,17 +1450,8 @@ pub fn sign_document_node(
     )?;
 
     let signature = if let Some(ref hsm_signer) = ctx.hsm_signer {
-        // Alias-aware, like the text path above.
-        if !bergshamra_crypto::sign::uri_matches_algorithm(&sig_method_uri, hsm_signer.algorithm())
-        {
-            let signer_uri =
-                bergshamra_crypto::sign::kryptering_algorithm_uri(hsm_signer.algorithm());
-            return Err(Error::UnsupportedAlgorithm(format!(
-                "HSM signer algorithm {:?} (URI {}) does not match the template's SignatureMethod {sig_method_uri}",
-                hsm_signer.algorithm(),
-                signer_uri.unwrap_or("<unmapped>"),
-            )));
-        }
+        // Algorithm compatibility with `sig_method_uri` was already verified
+        // fail-fast before reference digest computation.
         hsm_signer
             .sign(&c14n_signed_info)
             .map_err(crate::map_kryptering_err)?
@@ -1782,6 +1772,29 @@ fn populate_x509_data_document(doc: &mut Document<'_>, sig_node: NodeId, x509_ch
         doc.append_child(cert_node, text_node);
         doc.append_child(x509_data_id, cert_node);
     }
+}
+
+/// Verify that an injected HSM signer's algorithm matches the declared
+/// `<SignatureMethod>` URI.
+///
+/// The comparison is alias-aware (e.g., W3C vs xmlsec ML-DSA identifiers refer
+/// to the same algorithm while the emitted document preserves the template's
+/// declared URI). Called fail-fast before expensive canonicalization and
+/// reference digesting so misconfigured signers fail without hashing payloads.
+#[inline]
+fn ensure_hsm_signer_matches(
+    hsm_signer: &dyn kryptering::Signer,
+    sig_method_uri: &str,
+) -> Result<(), Error> {
+    if !bergshamra_crypto::sign::uri_matches_algorithm(sig_method_uri, hsm_signer.algorithm()) {
+        let signer_uri = bergshamra_crypto::sign::kryptering_algorithm_uri(hsm_signer.algorithm());
+        return Err(Error::UnsupportedAlgorithm(format!(
+            "HSM signer algorithm {:?} (URI {}) does not match the template's SignatureMethod {sig_method_uri}",
+            hsm_signer.algorithm(),
+            signer_uri.unwrap_or("<unmapped>"),
+        )));
+    }
+    Ok(())
 }
 
 fn validate_signature_method(uri: &str) -> Result<&str, Error> {
@@ -4571,5 +4584,177 @@ mod tests {
             &root_xml[insert_at..]
         );
         assert!(crate::verify::verify(&ctx, &spliced).unwrap().is_valid());
+    }
+
+    /// Concurrent XML signing with a shared HSM signer across both patterns:
+    /// (A) sharing one `Arc<DsigContext>` across threads (zero per-request allocation)
+    /// and (B) attaching `Arc::clone(&signer)` to per-request contexts via
+    /// `with_shared_hsm_signer`, plus fail-fast algorithm mismatch rejection.
+    #[test]
+    fn shared_hsm_signer_concurrent_xml_signing_and_fail_fast_mismatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingSoftwareSigner {
+            inner: kryptering::SoftwareSigner,
+            calls: AtomicUsize,
+        }
+
+        impl kryptering::Signer for CountingSoftwareSigner {
+            fn algorithm(&self) -> kryptering::SignatureAlgorithm {
+                self.inner.algorithm()
+            }
+
+            fn sign(&self, data: &[u8]) -> kryptering::Result<Vec<u8>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.sign(data)
+            }
+        }
+
+        let key = kryptering::SoftwareKey::from_symmetric_bytes(
+            kryptering::KeyAlgorithm::Hmac,
+            b"0123456789abcdef0123456789abcdef",
+        )
+        .expect("HMAC key");
+        let alg = kryptering::SignatureAlgorithm::Hmac(kryptering::HashAlgorithm::Sha256);
+        let shared_signer = Arc::new(CountingSoftwareSigner {
+            inner: kryptering::SoftwareSigner::new(alg, key.clone()).expect("HMAC signer"),
+            calls: AtomicUsize::new(0),
+        });
+        let shared_verifier =
+            Arc::new(kryptering::SoftwareVerifier::new(alg, key).expect("HMAC verifier"));
+
+        let shared_ctx = Arc::new(
+            DsigContext::new(bergshamra_keys::KeysManager::new())
+                .with_shared_hsm_signer(Arc::clone(&shared_signer))
+                .with_shared_hsm_verifier(Arc::clone(&shared_verifier)),
+        );
+
+        // Fail-fast: algorithm mismatch on `sign_enveloped_xml` must reject
+        // before calling the signer (and before streaming a bad payload).
+        let mismatch_opts = EnvelopedSignatureOptions::new(
+            None,
+            algorithm::RSA_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            Some("<ds:KeyInfo/>"),
+        );
+        let err = sign_enveloped_xml(&shared_ctx, "<NotEvenValidXml", mismatch_opts)
+            .expect_err("algorithm mismatch must fail fast before parsing/streaming");
+        assert!(
+            matches!(err, Error::UnsupportedAlgorithm(_)),
+            "expected UnsupportedAlgorithm, got {err:?}"
+        );
+        assert_eq!(shared_signer.calls.load(Ordering::SeqCst), 0);
+
+        // Pattern A: 4 threads sharing one `Arc<DsigContext>` via `sign_enveloped_xml`.
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let ctx = Arc::clone(&shared_ctx);
+            handles.push(std::thread::spawn(move || {
+                let doc_id = format!("doc-{tid}");
+                let xml = format!(r#"<Doc Id="{doc_id}"><Payload>thread-{tid}</Payload></Doc>"#);
+                let opts = EnvelopedSignatureOptions::new(
+                    Some(&doc_id),
+                    algorithm::HMAC_SHA256,
+                    algorithm::SHA256,
+                    algorithm::EXC_C14N,
+                    Some("<ds:KeyInfo/>"),
+                );
+                let signed = sign_enveloped_xml(&ctx, &xml, opts).expect("enveloped sign");
+                let res = crate::verify::verify(&ctx, &signed).expect("verify");
+                assert!(res.is_valid(), "thread {tid} signature invalid: {res:?}");
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread panicked");
+        }
+
+        // Pattern B: 4 threads creating per-request `DsigContext`s sharing one
+        // `Arc<CountingSoftwareSigner>` via `with_shared_hsm_signer`.
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let signer = Arc::clone(&shared_signer);
+            let verifier = Arc::clone(&shared_verifier);
+            handles.push(std::thread::spawn(move || {
+                let ctx = DsigContext::new(bergshamra_keys::KeysManager::new())
+                    .with_shared_hsm_signer(signer)
+                    .with_shared_hsm_verifier(verifier);
+                let req_id = format!("req-{tid}");
+                let xml =
+                    format!(r#"<Doc Id="{req_id}"><Payload>per-request-{tid}</Payload></Doc>"#);
+                let opts = EnvelopedSignatureOptions::new(
+                    Some(&req_id),
+                    algorithm::HMAC_SHA256,
+                    algorithm::SHA256,
+                    algorithm::EXC_C14N,
+                    Some("<ds:KeyInfo/>"),
+                );
+                let signed = sign_enveloped_xml(&ctx, &xml, opts).expect("enveloped sign");
+                let res = crate::verify::verify(&ctx, &signed).expect("verify");
+                assert!(res.is_valid(), "req {tid} signature invalid: {res:?}");
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread panicked");
+        }
+
+        assert_eq!(shared_signer.calls.load(Ordering::SeqCst), 8);
+    }
+
+    /// Regression: `sign_enveloped_document_with_node` must validate an injected
+    /// HSM signer's algorithm before mutating the caller's document or invoking
+    /// the signer.
+    #[test]
+    fn sign_enveloped_document_with_node_mismatch_leaves_document_unchanged() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingSigner {
+            alg: kryptering::SignatureAlgorithm,
+            calls: AtomicUsize,
+        }
+
+        impl kryptering::Signer for CountingSigner {
+            fn algorithm(&self) -> kryptering::SignatureAlgorithm {
+                self.alg
+            }
+
+            fn sign(&self, _data: &[u8]) -> kryptering::Result<Vec<u8>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                unreachable!("mismatched signer must never be invoked")
+            }
+        }
+
+        let signer = Arc::new(CountingSigner {
+            alg: kryptering::SignatureAlgorithm::Hmac(kryptering::HashAlgorithm::Sha256),
+            calls: AtomicUsize::new(0),
+        });
+        let ctx = DsigContext::new(bergshamra_keys::KeysManager::new())
+            .with_shared_hsm_signer(Arc::clone(&signer));
+
+        let mut doc = uppsala::parse(r#"<Root Id="r1"><Data>unchanged</Data></Root>"#)
+            .expect("parse document");
+        let before = doc.to_xml();
+
+        let mismatch_opts = EnvelopedSignatureOptions::new(
+            Some("r1"),
+            algorithm::RSA_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            Some("<ds:KeyInfo/>"),
+        );
+        let err = sign_enveloped_document_with_node(&ctx, &mut doc, mismatch_opts)
+            .expect_err("mismatched HSM signer must fail fast");
+        assert!(
+            matches!(err, Error::UnsupportedAlgorithm(_)),
+            "expected UnsupportedAlgorithm, got {err:?}"
+        );
+        assert_eq!(
+            doc.to_xml(),
+            before,
+            "document must remain unchanged when HSM signer algorithm mismatches"
+        );
+        assert_eq!(signer.calls.load(Ordering::SeqCst), 0);
     }
 }

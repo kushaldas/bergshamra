@@ -148,6 +148,50 @@
 //! let mut ctx = DsigContext::new(keys_manager);
 //! ctx.verify_keys = true;
 //! ```
+//!
+//! ## HSM Signing and PKCS#11 Session Pooling
+//!
+//! When the `pkcs11` feature is enabled (on by default), `kryptering::pkcs11`
+//! provides `Pkcs11SessionPool` and `PooledPkcs11Signer` for parallel HSM
+//! signing with automatic single-flight failover recovery:
+//!
+//! - **Best performance (zero per-request allocation):** create one
+//!   `Pkcs11SessionPool` per token at startup, attach a pooled signer once via
+//!   `DsigContext::with_pooled_hsm_signer` (or
+//!   [`DsigContext::with_hsm_signer`]), and share `&DsigContext` (e.g. via
+//!   `Arc<DsigContext>`) across worker threads. Pairing this with
+//!   [`sign::sign_enveloped_xml`] combines single-pass streaming C14N with
+//!   parallel HSM sessions.
+//! - **Per-request contexts:** if each request needs its own `DsigContext`
+//!   (custom `url_maps`, `id_attrs`, or `base_dir`), create
+//!   `Arc<PooledPkcs11Signer>` once at startup and pass clones to
+//!   [`DsigContext::with_shared_hsm_signer`]. Do **not** call `pool.signer(...)`
+//!   or `with_pooled_hsm_signer(...)` per request.
+//! - **Multi-key tokens:** create multiple signers from one `Pkcs11SessionPool`
+//!   to share a single login epoch without hitting `CKR_USER_ALREADY_LOGGED_IN`.
+//!
+//! See `docs/adr/0018-pkcs11-session-pool-hsm-signing.md` for full concurrency,
+//! failover, PIN-retention, and key-rotation tradeoffs.
+//!
+//! ```rust,ignore
+//! use std::path::Path;
+//! use std::sync::Arc;
+//! use bergshamra_dsig::{DsigContext, sign};
+//! use bergshamra_keys::KeysManager;
+//! use kryptering::{HashAlgorithm, SignatureAlgorithm};
+//! use kryptering::pkcs11::{Pkcs11Provider, Pkcs11SessionPool};
+//!
+//! let provider = Pkcs11Provider::new(Path::new("/usr/lib/softhsm/libsofthsm2.so"))?;
+//! let pool = Pkcs11SessionPool::new(provider, "1234")?;
+//! let alg = SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::Sha256);
+//!
+//! // Startup: bind once and share across threads.
+//! let ctx = Arc::new(
+//!     DsigContext::new(KeysManager::new())
+//!         .with_pooled_hsm_signer(&pool, "signing-key", alg)?,
+//! );
+//! let signed_xml = sign::sign(&ctx, template_xml)?;
+//! ```
 
 pub mod context;
 mod digest_sink;

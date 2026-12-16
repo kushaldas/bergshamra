@@ -27,6 +27,34 @@
     encapsulation and decapsulation in `bergshamra-dsig`.
   - Documented design and security considerations (including FIPS 203 §7.3
     implicit rejection) in `docs/adr/0017-ml-kem-key-transport.md`.
+- **Pooled PKCS#11 HSM signing and shared signer integration** backed by
+  `kryptering 0.8.3`'s `Pkcs11SessionPool` and `PooledPkcs11Signer`:
+  - Re-exported `kryptering::pkcs11` (under `pkcs11`) and `EcCurve`,
+    `HashAlgorithm`, `SignatureAlgorithm`, `Signer`, and `Verifier` from the
+    top-level `bergshamra` facade crate.
+  - Added `DsigContext::with_shared_hsm_signer` and
+    `DsigContext::with_shared_hsm_verifier` accepting `Arc<S>` (`S: ?Sized`)
+    with single-hop dispatch for concrete types such as
+    `Arc<PooledPkcs11Signer>`, keeping `pub hsm_signer` / `pub hsm_verifier`
+    backwards-compatible.
+  - Added `#[cfg(feature = "pkcs11")]` startup builders
+    `DsigContext::with_pooled_hsm_signer` and
+    `DsigContext::with_pooled_hsm_signer_by_id`.
+  - Added unit tests and SoftHSM2 integration tests covering pooled RSA/ECDSA
+    XML signing, multi-key sharing on one pool, and 8-thread concurrent
+    enveloped signing across both shared-context and per-request-context
+    patterns.
+  - Documented architecture, concurrency/performance patterns, and security
+    tradeoffs in `docs/adr/0018-pkcs11-session-pool-hsm-signing.md`.
+
+### Performance
+
+- Validate injected HSM signer algorithm compatibility fail-fast before
+  streaming C14N, document mutation, or `<Reference>` digest computation across
+  `sign`, `sign_owned`, `sign_enveloped_xml`,
+  `build_enveloped_signature_from_digest`, `sign_document`, and
+  `sign_enveloped_document`, avoiding wasted payload hashing on misconfigured
+  signers.
 
 ## 0.12.3 [2026-12-15]
 

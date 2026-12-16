@@ -191,6 +191,41 @@ Use `sign_owned` when the caller already owns a generated template `String` and
 wants to avoid the initial clone that the borrowed `sign` convenience wrapper
 performs.
 
+### HSM / PKCS#11 pooled signing
+
+With the default `pkcs11` feature enabled, Bergshamra re-exports
+`bergshamra::pkcs11` (`Pkcs11Provider`, `Pkcs11SessionPool`,
+`PooledPkcs11Signer`, and single-session types) from Kryptering. For
+multi-threaded or HA HSM deployments, bind a pooled signer **once at startup**
+and share `Arc<DsigContext>` across threads (zero per-request allocation), or
+share an `Arc<PooledPkcs11Signer>` across per-request contexts via
+`DsigContext::with_shared_hsm_signer`:
+
+```rust
+use std::path::Path;
+use std::sync::Arc;
+use bergshamra::pkcs11::{Pkcs11Provider, Pkcs11SessionPool};
+use bergshamra::{DsigContext, HashAlgorithm, KeysManager, SignatureAlgorithm};
+
+let provider = Pkcs11Provider::new(Path::new("/usr/lib/softhsm/libsofthsm2.so"))?;
+let pool = Pkcs11SessionPool::new(provider, "1234")?;
+let ctx = Arc::new(
+    DsigContext::new(KeysManager::new()).with_pooled_hsm_signer(
+        &pool,
+        "signing-key",
+        SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::Sha256),
+    )?,
+);
+let signed = bergshamra::sign(&ctx, template_xml)?;
+```
+
+Single-threaded callers incur no extra sessions (sibling sessions open lazily),
+while concurrent callers avoid `Mutex<Session>` convoying and recover
+single-flight across HSM failover. Keep single-session `Pkcs11Signer` if policy
+forbids retaining the token PIN in process memory (`Zeroizing<Vec<u8>>`). See
+[docs/adr/0018-pkcs11-session-pool-hsm-signing.md](docs/adr/0018-pkcs11-session-pool-hsm-signing.md)
+for details.
+
 The 0.8.0 key, digest, and client changes are summarized in the
 [migration guide](docs/migration-0.8.md).
 
