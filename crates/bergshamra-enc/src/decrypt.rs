@@ -14,6 +14,7 @@ use crate::context::EncContext;
 use bergshamra_core::{algorithm, ns, Error};
 use std::collections::HashMap;
 use uppsala::{Document, NodeId};
+use zeroize::Zeroizing;
 
 /// Decrypt an XML document containing `<EncryptedData>`.
 ///
@@ -72,7 +73,7 @@ pub fn decrypt_to_bytes(ctx: &EncContext, xml: &str) -> Result<Vec<u8>, Error> {
     let effective_key = if key_bytes.len() > expected_key_size && expected_key_size > 0 {
         &key_bytes[..expected_key_size]
     } else {
-        &key_bytes
+        key_bytes.as_slice()
     };
 
     // Decrypt
@@ -137,11 +138,18 @@ fn resolve_decryption_key(
     enc_data_id: NodeId,
     id_map: &HashMap<String, NodeId>,
     enc_uri: &str,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let expected_key_size = key_length_for_algorithm(enc_uri);
     let key_info_id = find_child_element(doc, enc_data_id, ns::DSIG, ns::node::KEY_INFO);
 
     if let Some(ki_id) = key_info_id {
-        // Try all EncryptedKey elements inside KeyInfo -- use the first that succeeds
+        // The direct KEM establishes the content key. Propagate every failure
+        // before a sibling DerivedKey or KeyName can supply a different key.
+        if let Some((id, _)) = crate::encrypt::direct_ml_kem_recipient(doc, ki_id)? {
+            return decrypt_encrypted_key(ctx, doc, id, id_map, expected_key_size);
+        }
+
+        // Legacy transports allow trying multiple recipients.
         let mut last_ek_error = None;
         // Capture the last DerivedKey error too. Silently swallowing derivation
         // failures used to fall through to the KeyName lookup below, which
@@ -158,7 +166,7 @@ fn resolve_decryption_key(
             let child_local = &*elem.name.local_name;
 
             if child_ns == ns::ENC && child_local == ns::node::ENCRYPTED_KEY {
-                match decrypt_encrypted_key(ctx, doc, child_id, id_map) {
+                match decrypt_encrypted_key(ctx, doc, child_id, id_map, expected_key_size) {
                     Ok(key) => return Ok(key),
                     Err(e) => {
                         last_ek_error = Some(e);
@@ -169,7 +177,7 @@ fn resolve_decryption_key(
             // Try DerivedKey (ConcatKDF / PBKDF2)
             if child_ns == ns::ENC11 && child_local == ns::node::DERIVED_KEY {
                 match resolve_derived_key(ctx, doc, child_id, enc_uri) {
-                    Ok(key) => return Ok(key),
+                    Ok(key) => return Ok(Zeroizing::new(key)),
                     Err(e) => {
                         last_derived_error = Some(e);
                     }
@@ -192,7 +200,7 @@ fn resolve_decryption_key(
                 if !name.is_empty() {
                     if let Some(key) = ctx.keys_manager.find_by_name(name) {
                         if let Some(bytes) = key.symmetric_key_bytes() {
-                            return Ok(bytes.to_vec());
+                            return Ok(Zeroizing::new(bytes.to_vec()));
                         }
                     }
                 }
@@ -207,7 +215,13 @@ fn resolve_decryption_key(
                                 if let Some(&target_id) = id_map.get(id) {
                                     // Verify that the target node is an element
                                     if doc.element(target_id).is_some() {
-                                        return decrypt_encrypted_key(ctx, doc, target_id, id_map);
+                                        return decrypt_encrypted_key(
+                                            ctx,
+                                            doc,
+                                            target_id,
+                                            id_map,
+                                            expected_key_size,
+                                        );
                                     } else {
                                         return Err(Error::InvalidUri(format!(
                                             "cannot resolve #{id}"
@@ -236,7 +250,7 @@ fn resolve_decryption_key(
     // Fallback: try first symmetric key in the manager
     let key = ctx.keys_manager.first_key()?;
     if let Some(bytes) = key.symmetric_key_bytes() {
-        Ok(bytes.to_vec())
+        Ok(Zeroizing::new(bytes.to_vec()))
     } else {
         Err(Error::Key("no suitable decryption key found".into()))
     }
@@ -248,7 +262,8 @@ fn decrypt_encrypted_key(
     doc: &Document<'_>,
     enc_key_id: NodeId,
     id_map: &HashMap<String, NodeId>,
-) -> Result<Vec<u8>, Error> {
+    expected_key_size: usize,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     // Read EncryptionMethod on EncryptedKey
     let enc_method_id =
         find_child_element(doc, enc_key_id, ns::ENC, ns::node::ENCRYPTION_METHOD)
@@ -274,6 +289,7 @@ fn decrypt_encrypted_key(
                 ctx.ensure_hsm_decryptor_matches(enc_uri)?;
                 hsm_decryptor
                     .decrypt(&cipher_bytes)
+                    .map(Zeroizing::new)
                     .map_err(map_kryptering_err)
             } else {
                 // Software path
@@ -292,8 +308,22 @@ fn decrypt_encrypted_key(
                         "RSA private key required for key transport".into(),
                     ));
                 }
-                transport.decrypt(&private_key, &cipher_bytes)
+                transport
+                    .decrypt(&private_key, &cipher_bytes)
+                    .map(Zeroizing::new)
             }
+        }
+
+        // ML-KEM (FIPS 203) direct key encapsulation
+        algorithm::ML_KEM_512 | algorithm::ML_KEM_768 | algorithm::ML_KEM_1024 => {
+            decrypt_ml_kem_encrypted_key(
+                ctx,
+                doc,
+                enc_key_id,
+                enc_uri,
+                &cipher_bytes,
+                expected_key_size,
+            )
         }
 
         // AES Key Wrap -- select key by expected size, or derive via ECDH-ES
@@ -302,6 +332,7 @@ fn decrypt_encrypted_key(
                 ctx.ensure_hsm_key_unwrapper_matches(enc_uri)?;
                 hsm_unwrapper
                     .unwrap(&cipher_bytes)
+                    .map(Zeroizing::new)
                     .map_err(map_kryptering_err)
             } else {
                 // Software path
@@ -316,7 +347,7 @@ fn decrypt_encrypted_key(
                 if let Some(kek) =
                     resolve_agreement_method_kek(ctx, doc, enc_key_id, expected_kek_size)?
                 {
-                    return kw.unwrap(&kek, &cipher_bytes);
+                    return kw.unwrap(&kek, &cipher_bytes).map(Zeroizing::new);
                 }
                 // Fall back to named/static AES key
                 let aes_key = ctx
@@ -327,7 +358,7 @@ fn decrypt_encrypted_key(
                 let kek_bytes = aes_key
                     .symmetric_key_bytes()
                     .ok_or_else(|| Error::Key("AES key has no bytes".into()))?;
-                kw.unwrap(kek_bytes, &cipher_bytes)
+                kw.unwrap(kek_bytes, &cipher_bytes).map(Zeroizing::new)
             }
         }
 
@@ -342,7 +373,7 @@ fn decrypt_encrypted_key(
             let kek_bytes = des_key
                 .symmetric_key_bytes()
                 .ok_or_else(|| Error::Key("no symmetric key for 3DES key unwrap".into()))?;
-            kw.unwrap(kek_bytes, &cipher_bytes)
+            kw.unwrap(kek_bytes, &cipher_bytes).map(Zeroizing::new)
         }
 
         // Regular cipher (AES-CBC/GCM, 3DES-CBC) used to encrypt key material
@@ -355,13 +386,110 @@ fn decrypt_encrypted_key(
         | algorithm::TRIPLEDES_CBC => {
             let cipher = bergshamra_crypto::cipher::from_uri(enc_uri)?;
             let kek_bytes = resolve_encrypted_key_kek(ctx, doc, enc_key_id)?;
-            cipher.decrypt(&kek_bytes, &cipher_bytes)
+            cipher
+                .decrypt(&kek_bytes, &cipher_bytes)
+                .map(Zeroizing::new)
         }
 
         _ => Err(Error::UnsupportedAlgorithm(format!(
             "EncryptedKey method: {enc_uri}"
         ))),
     }
+}
+
+/// Decapsulate an ML-KEM `<EncryptedKey>` ciphertext and derive the content
+/// encryption key sized to `expected_key_size` bytes.
+///
+/// Resolves the recipient private key strictly by `<ds:KeyName>` when present
+/// (verifying both exact [`kryptering::MlKemVariant`] and private-key presence)
+/// or falls back to [`bergshamra_keys::KeysManager::find_ml_kem_private`].
+///
+/// Per FIPS 203 §7.3, a tampered ciphertext of valid length does not fail
+/// decapsulation directly; instead it yields a pseudorandom secret so the
+/// subsequent authenticated cipher (e.g. AES-GCM) rejects decryption.
+#[cfg(feature = "post-quantum")]
+fn decrypt_ml_kem_encrypted_key(
+    ctx: &EncContext,
+    doc: &Document<'_>,
+    enc_key_id: NodeId,
+    enc_uri: &str,
+    cipher_bytes: &[u8],
+    expected_key_size: usize,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let variant = bergshamra_crypto::kem::variant_from_uri(enc_uri)?;
+    let expected_alg =
+        kryptering::KeyAlgorithm::PostQuantum(kryptering::PqAlgorithm::MlKem(variant));
+
+    let kem_key = if let Some(ki_id) =
+        find_child_element(doc, enc_key_id, ns::DSIG, ns::node::KEY_INFO)
+    {
+        if let Some(key_name_id) = find_child_element(doc, ki_id, ns::DSIG, ns::node::KEY_NAME) {
+            let name = doc.text_content_deep(key_name_id);
+            let name = name.trim();
+            if !name.is_empty() {
+                let key = ctx.keys_manager.find_by_name(name).ok_or_else(|| {
+                    Error::KeyNotFound(format!("ML-KEM private key '{name}' not found"))
+                })?;
+                if key.data.algorithm() != expected_alg {
+                    return Err(Error::Key(format!(
+                        "key '{name}' has algorithm {}, expected {}",
+                        key.algorithm_name(),
+                        variant.name()
+                    )));
+                }
+                if !key.has_private_key() {
+                    return Err(Error::Key(format!(
+                        "key '{name}' has no {} private key material",
+                        variant.name()
+                    )));
+                }
+                Some(key)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let kem_key = match kem_key {
+        Some(key) => key,
+        None => ctx
+            .keys_manager
+            .find_ml_kem_private(variant)
+            .ok_or_else(|| {
+                Error::Key(format!(
+                    "no {} private key for EncryptedKey decryption",
+                    variant.name()
+                ))
+            })?,
+    };
+
+    let private_key = required_software_key(kem_key)?;
+    if !private_key.has_private_key() {
+        return Err(Error::Key(format!(
+            "{} private key required for key decapsulation",
+            variant.name()
+        )));
+    }
+    let shared_secret = bergshamra_crypto::kem::decapsulate(enc_uri, &private_key, cipher_bytes)?;
+    bergshamra_crypto::kem::derive_cek_from_shared_secret(&shared_secret, expected_key_size)
+}
+
+#[cfg(not(feature = "post-quantum"))]
+fn decrypt_ml_kem_encrypted_key(
+    _ctx: &EncContext,
+    _doc: &Document<'_>,
+    _enc_key_id: NodeId,
+    enc_uri: &str,
+    _cipher_bytes: &[u8],
+    _expected_key_size: usize,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    Err(Error::UnsupportedAlgorithm(format!(
+        "ML-KEM requires the post-quantum feature: {enc_uri}"
+    )))
 }
 
 /// Resolve the key-encryption key (KEK) for an EncryptedKey that uses a regular cipher.

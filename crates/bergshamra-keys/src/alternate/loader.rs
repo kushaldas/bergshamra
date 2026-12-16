@@ -242,6 +242,19 @@ pub fn try_load_pq_public_key(_spki_der: &[u8]) -> Option<Key> {
     None
 }
 
+/// Generate a fresh ML-KEM (FIPS 203) key pair for the requested parameter set.
+///
+/// Delegates to [`bergshamra_crypto::kem::generate_key`], which returns
+/// [`Error::UnsupportedAlgorithm`] on providers without ML-KEM support.
+#[cfg(feature = "post-quantum")]
+pub fn generate_ml_kem_key(variant: kryptering::MlKemVariant) -> Result<Key, Error> {
+    let software_key = bergshamra_crypto::kem::generate_key(variant)?;
+    Ok(Key::new(
+        KeyData::from_software_key(software_key),
+        KeyUsage::Any,
+    ))
+}
+
 fn pem_der(pem_data: &[u8], expected_label: &str) -> Result<Vec<u8>, Error> {
     let (label, der) = pem_rfc7468::decode_vec(pem_data)
         .map_err(|err| Error::Key(format!("failed to decode PEM: {err}")))?;

@@ -31,6 +31,8 @@ rustcrypto = [
     # provider-neutral `post-quantum` URI/API surface with another provider
     # must not pull RustCrypto primitive implementations into that build.
     "dep:ml-dsa",
+    "dep:ml-kem",
+    "dep:subtle",
     "dep:slh-dsa",
     "dep:const-oid-pq",
     "pkcs8/encryption",
@@ -64,6 +66,8 @@ rsa = { workspace = true, optional = true }
 ecdsa = { workspace = true, optional = true }
 dsa = { workspace = true, optional = true }
 ml-dsa = { workspace = true, optional = true }
+ml-kem = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
 slh-dsa = { workspace = true, optional = true }
 p256 = { workspace = true, features = ["ecdsa"], optional = true }
 p384 = { workspace = true, features = ["ecdsa"], optional = true }

@@ -230,6 +230,7 @@ dependencies = [
  "kryptering",
  "rsa",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -250,6 +251,7 @@ dependencies = [
  "rsa",
  "uppsala",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]
@@ -265,6 +267,7 @@ dependencies = [
  "bergshamra-xml",
  "kryptering",
  "uppsala",
+ "zeroize",
 ]
 
 [[package]]
@@ -283,6 +286,7 @@ dependencies = [
  "getrandom 0.4.4",
  "kryptering",
  "ml-dsa",
+ "ml-kem",
  "num-bigint-dig",
  "num-traits",
  "p256",
@@ -294,6 +298,7 @@ dependencies = [
  "rsa",
  "slh-dsa",
  "spki 0.7.3",
+ "subtle",
  "tsp-ltv",
  "uppsala",
  "x25519-dalek",

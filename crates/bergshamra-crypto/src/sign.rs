@@ -26,6 +26,12 @@ pub enum PqAlgorithm {
     SlhDsaSha2_192s,
     SlhDsaSha2_256f,
     SlhDsaSha2_256s,
+    /// ML-KEM-512 (FIPS 203) key encapsulation parameter set (never valid for XML-DSig signing).
+    MlKem512,
+    /// ML-KEM-768 (FIPS 203) key encapsulation parameter set (never valid for XML-DSig signing).
+    MlKem768,
+    /// ML-KEM-1024 (FIPS 203) key encapsulation parameter set (never valid for XML-DSig signing).
+    MlKem1024,
 }
 
 impl PqAlgorithm {
@@ -40,12 +46,17 @@ impl PqAlgorithm {
             Self::SlhDsaSha2_192s => "SLH-DSA-SHA2-192s",
             Self::SlhDsaSha2_256f => "SLH-DSA-SHA2-256f",
             Self::SlhDsaSha2_256s => "SLH-DSA-SHA2-256s",
+            Self::MlKem512 => "ML-KEM-512",
+            Self::MlKem768 => "ML-KEM-768",
+            Self::MlKem1024 => "ML-KEM-1024",
         }
     }
 
     #[cfg(feature = "post-quantum")]
     pub fn to_kryptering(self) -> kryptering::PqAlgorithm {
-        use kryptering::{MlDsaVariant as M, PqAlgorithm as P, SlhDsaVariant as S};
+        use kryptering::{
+            MlDsaVariant as M, MlKemVariant as K, PqAlgorithm as P, SlhDsaVariant as S,
+        };
         match self {
             Self::MlDsa44 => P::MlDsa(M::MlDsa44),
             Self::MlDsa65 => P::MlDsa(M::MlDsa65),
@@ -56,6 +67,9 @@ impl PqAlgorithm {
             Self::SlhDsaSha2_192s => P::SlhDsa(S::Sha2_192s),
             Self::SlhDsaSha2_256f => P::SlhDsa(S::Sha2_256f),
             Self::SlhDsaSha2_256s => P::SlhDsa(S::Sha2_256s),
+            Self::MlKem512 => P::MlKem(K::MlKem512),
+            Self::MlKem768 => P::MlKem(K::MlKem768),
+            Self::MlKem1024 => P::MlKem(K::MlKem1024),
         }
     }
 }
@@ -669,5 +683,39 @@ mod tests {
             algorithm::RSA_SHA256,
             S::RsaPkcs1v15(H::Sha512)
         ));
+    }
+
+    #[cfg(feature = "post-quantum")]
+    #[test]
+    fn ml_kem_keys_and_uris_rejected_for_signing() {
+        use kryptering::{KeyAlgorithm as K, MlKemVariant as V, PqAlgorithm as P};
+
+        for kem_uri in [
+            algorithm::ML_KEM_512,
+            algorithm::ML_KEM_768,
+            algorithm::ML_KEM_1024,
+        ] {
+            assert!(from_uri(kem_uri).is_err());
+            assert!(!is_pq_algorithm(kem_uri));
+            assert!(canonical_signature_uri(kem_uri).is_none());
+        }
+
+        for variant in [V::MlKem512, V::MlKem768, V::MlKem1024] {
+            let key_alg = K::PostQuantum(P::MlKem(variant));
+            for sig_uri in [
+                algorithm::RSA_SHA256,
+                algorithm::HMAC_SHA256,
+                algorithm::ML_DSA_44,
+                algorithm::ML_DSA_65_W3C,
+                algorithm::ML_KEM_512,
+                algorithm::ML_KEM_768,
+                algorithm::ML_KEM_1024,
+            ] {
+                assert!(
+                    !key_algorithm_matches_signature_uri(sig_uri, key_alg),
+                    "ML-KEM key must never match signing URI {sig_uri}"
+                );
+            }
+        }
     }
 }

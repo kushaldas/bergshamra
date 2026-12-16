@@ -20,6 +20,7 @@ pkcs11 = ["kryptering/pkcs11"]
 [dependencies]
 bergshamra-core.workspace = true
 kryptering.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 getrandom.workspace = true

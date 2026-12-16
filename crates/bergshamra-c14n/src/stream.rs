@@ -1453,8 +1453,18 @@ pub fn inspect_enveloped_signature(xml: &str, id_attrs: &[&str]) -> Option<Envel
     None
 }
 
+/// Maximum element nesting depth, matching `uppsala::parse` (`DEFAULT_MAX_DEPTH`).
+///
+/// Both [`inspect_enveloped_signature`] and [`try_stream_canonicalize`] enforce
+/// this cap so streaming scanning never accepts deeper XML than the DOM parser
+/// or allows the element stack to grow without bound on untrusted input.
+const MAX_ELEMENT_DEPTH: usize = uppsala::parser::DEFAULT_MAX_DEPTH as usize;
+
 /// Find the byte offset immediately after the matching closing tag for an
 /// element whose opening tag ended at `start_after_open` with QName `target_qname`.
+///
+/// Assumes the target element is a direct child of the document root (depth 2)
+/// and returns `None` if nesting exceeds [`MAX_ELEMENT_DEPTH`].
 fn find_matching_element_end(
     xml: &str,
     bytes: &[u8],
@@ -1487,6 +1497,12 @@ fn find_matching_element_end(
         } else if bytes[pos..].starts_with(b"<!") {
             return None;
         } else {
+            // Root (1) plus open elements from `<Signature>` (`depth`) is the
+            // ancestor count for this nested start tag; reject at `>= MAX_ELEMENT_DEPTH`
+            // to match `uppsala::parse` (including self-closing elements).
+            if 1 + depth >= MAX_ELEMENT_DEPTH {
+                return None;
+            }
             // Skip nested start tag (respecting attribute quotes)
             let (_, _, mut p) = parse_ascii_qname(xml, bytes, pos + 1)?;
             let mut self_closing = false;
@@ -1567,6 +1583,7 @@ impl<'a> ElemIdSet<'a> {
 enum SegmentExit {
     DoneRoot(usize),
     ReachedSplit,
+    DepthExceeded,
     Fallback,
 }
 
@@ -1852,6 +1869,13 @@ fn run_stream_segment<'a, W: C14nSink>(
         }
 
         // Start tag `<qname ...>` or `<qname .../>`
+        // Enforce the same nesting cap as `uppsala::parse` before pushing or
+        // scanning the tag so `tag_stack` stays bounded on untrusted input
+        // (and self-closing elements at depth `MAX_ELEMENT_DEPTH + 1` are also
+        // rejected, matching `uppsala::PullParser`).
+        if tag_stack.len() >= MAX_ELEMENT_DEPTH {
+            return SegmentExit::DepthExceeded;
+        }
         let Some((elem_qname, elem_colon, mut p)) = parse_ascii_qname(xml, bytes, pos + 1) else {
             return SegmentExit::Fallback;
         };
@@ -2145,7 +2169,8 @@ fn run_stream_segment<'a, W: C14nSink>(
 /// parallel chunk canonicalization with exact depth-1 boundary proofs across
 /// up to 4 CPU cores.
 ///
-/// Literal characters outside the XML 1.0 Char production cause a parse error.
+/// Literal characters outside the XML 1.0 Char production or element nesting
+/// exceeding `uppsala::parser::DEFAULT_MAX_DEPTH` (128) cause a parse error.
 ///
 /// Returns:
 /// - `Ok(Some(StreamInfo))` if the entire document was validated and streamed.
@@ -2618,6 +2643,27 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
                             }
                             parallel_epilog_pos = Some(ep_pos);
                         } else {
+                            // If a worker whose start boundary is proven to be
+                            // at true depth 1 hit the nesting cap, return the
+                            // parse error directly without falling back to DOM.
+                            let mut proven_depth_exceeded = w0_exit == SegmentExit::DepthExceeded;
+                            if !proven_depth_exceeded && w0_exit == SegmentExit::ReachedSplit {
+                                for (ex, _, _, _) in &worker_results {
+                                    match *ex {
+                                        SegmentExit::DepthExceeded => {
+                                            proven_depth_exceeded = true;
+                                            break;
+                                        }
+                                        SegmentExit::ReachedSplit => continue,
+                                        SegmentExit::DoneRoot(_) | SegmentExit::Fallback => break,
+                                    }
+                                }
+                            }
+                            if proven_depth_exceeded {
+                                return Err(Error::XmlParse(format!(
+                                    "Element nesting exceeds maximum depth of {MAX_ELEMENT_DEPTH}"
+                                )));
+                            }
                             // Speculation did not prove exact depth-1 boundaries -> DOM fallback.
                             return Ok(None);
                         }
@@ -2642,6 +2688,11 @@ fn try_stream_canonicalize_with_threshold<W: C14nSink>(
                 &mut duplicate_id,
             ) {
                 SegmentExit::DoneRoot(ep_pos) => pos = ep_pos,
+                SegmentExit::DepthExceeded => {
+                    return Err(Error::XmlParse(format!(
+                        "Element nesting exceeds maximum depth of {MAX_ELEMENT_DEPTH}"
+                    )));
+                }
                 SegmentExit::ReachedSplit | SegmentExit::Fallback => return Ok(None),
             }
         }
@@ -3453,6 +3504,161 @@ mod tests {
                     bad as u32
                 );
             }
+        }
+    }
+
+    fn build_nested_xml(depth: usize, self_closing_leaf: bool) -> String {
+        assert!(depth >= 1);
+        let mut s = String::with_capacity(depth * 7 + 8);
+        let open_count = if self_closing_leaf { depth - 1 } else { depth };
+        for _ in 0..open_count {
+            s.push_str("<a>");
+        }
+        if self_closing_leaf {
+            s.push_str("<a/>");
+        } else {
+            s.push_str("ok");
+        }
+        for _ in 0..open_count {
+            s.push_str("</a>");
+        }
+        s
+    }
+
+    /// Regression (gamlastan PR #101 review comment #1): streaming C14N must
+    /// enforce `uppsala::parser::DEFAULT_MAX_DEPTH` (128) so deeply nested
+    /// input cannot reach an uncapped `tag_stack` or bypass DOM depth limits.
+    #[test]
+    fn stream_enforces_uppsala_max_element_depth() {
+        let opts = StreamOptions {
+            mode: C14nMode::Exclusive,
+            inclusive_prefixes: &[],
+            emit_comments: false,
+            include_top_level_misc: true,
+            skip_range: None,
+            id_attrs: &[],
+            initial_ids: &[],
+            expected_root_id: None,
+        };
+
+        // Exact cap (128 elements total) must succeed and match DOM C14N for
+        // both non-self-closing and self-closing leaves.
+        for self_closing in [false, true] {
+            let at_cap = build_nested_xml(MAX_ELEMENT_DEPTH, self_closing);
+            assert!(
+                uppsala::parse(&at_cap).is_ok(),
+                "uppsala::parse must accept depth == {MAX_ELEMENT_DEPTH} (self_closing={self_closing})"
+            );
+            assert_stream_matches_dom(&at_cap, C14nMode::Exclusive, &[]);
+            assert_stream_matches_dom(&at_cap, C14nMode::Inclusive, &[]);
+        }
+
+        // Exceeding the cap (129 elements, or 5_000 elements) must fail with a
+        // parse error directly in streaming C14N and in `canonicalize`.
+        for (depth, self_closing) in [
+            (MAX_ELEMENT_DEPTH + 1, false),
+            (MAX_ELEMENT_DEPTH + 1, true),
+            (5_000, false),
+        ] {
+            let over_cap = build_nested_xml(depth, self_closing);
+            assert!(uppsala::parse(&over_cap).is_err());
+
+            let mut out = Vec::new();
+            let err = try_stream_canonicalize(&over_cap, &opts, &mut out)
+                .expect_err("depth > DEFAULT_MAX_DEPTH must fail in try_stream_canonicalize");
+            assert!(
+                matches!(err, Error::XmlParse(ref m) if m.contains("maximum depth")),
+                "expected maximum-depth XmlParse error for depth={depth}, self_closing={self_closing}, got: {err:?}"
+            );
+
+            let c14n_err =
+                crate::canonicalize(&over_cap, C14nMode::Exclusive, None, &[] as &[&str])
+                    .expect_err("canonicalize must reject depth > DEFAULT_MAX_DEPTH");
+            assert!(
+                matches!(c14n_err, Error::XmlParse(ref m) if m.contains("maximum depth")),
+                "unexpected canonicalize error: {c14n_err:?}"
+            );
+        }
+
+        // Speculative parallel path: accept depth == 128 across chunks and
+        // reject depth == 129 in both the first chunk and a later chunk.
+        let deep_ok_child = build_nested_xml(MAX_ELEMENT_DEPTH - 1, false);
+        let deep_bad_child = build_nested_xml(MAX_ELEMENT_DEPTH, false);
+        let padding_child = "<item>payload-chunk-padding</item>";
+
+        let mut par_ok = String::from("<root>");
+        for _ in 0..8 {
+            par_ok.push_str(padding_child);
+        }
+        par_ok.push_str(&deep_ok_child);
+        for _ in 0..8 {
+            par_ok.push_str(padding_child);
+        }
+        par_ok.push_str("</root>");
+        let mut got = Vec::new();
+        let info = try_stream_canonicalize_with_threshold(&par_ok, &opts, &mut got, 64, true)
+            .expect("parallel streaming at exact cap must succeed");
+        assert!(info.is_some());
+
+        // Over-cap in a later chunk (after valid depth-1 splits).
+        let mut par_bad_late = String::from("<root>");
+        for _ in 0..16 {
+            par_bad_late.push_str(padding_child);
+        }
+        par_bad_late.push_str(&deep_bad_child);
+        par_bad_late.push_str("</root>");
+        let mut got = Vec::new();
+        let err = try_stream_canonicalize_with_threshold(&par_bad_late, &opts, &mut got, 64, true)
+            .expect_err("parallel streaming must reject depth > DEFAULT_MAX_DEPTH in later chunk");
+        assert!(
+            matches!(err, Error::XmlParse(ref m) if m.contains("maximum depth")),
+            "unexpected parallel late-chunk error: {err:?}"
+        );
+
+        // Over-cap in worker 0.
+        let mut par_bad_first = String::from("<root>");
+        par_bad_first.push_str(&deep_bad_child);
+        for _ in 0..16 {
+            par_bad_first.push_str(padding_child);
+        }
+        par_bad_first.push_str("</root>");
+        let mut got = Vec::new();
+        let err = try_stream_canonicalize_with_threshold(&par_bad_first, &opts, &mut got, 64, true)
+            .expect_err("parallel streaming must reject depth > DEFAULT_MAX_DEPTH in first chunk");
+        assert!(
+            matches!(err, Error::XmlParse(ref m) if m.contains("maximum depth")),
+            "unexpected parallel first-chunk error: {err:?}"
+        );
+    }
+
+    /// Regression (gamlastan PR #101 review comment #1):
+    /// `inspect_enveloped_signature` must stop and return `None` if nesting
+    /// inside `<ds:Signature>` exceeds `DEFAULT_MAX_DEPTH`.
+    #[test]
+    fn inspect_enveloped_signature_enforces_max_element_depth() {
+        let build_sig_doc = |inner_depth: usize, self_closing_leaf: bool| {
+            let inner = build_nested_xml(inner_depth, self_closing_leaf);
+            format!(
+                r#"<r xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:Signature>{inner}</ds:Signature></r>"#
+            )
+        };
+
+        // Total depth = root (1) + Signature (1) + inner_depth.
+        let max_inner = MAX_ELEMENT_DEPTH - 2;
+        for self_closing in [false, true] {
+            let at_cap = build_sig_doc(max_inner, self_closing);
+            assert!(uppsala::parse(&at_cap).is_ok());
+            assert!(
+                inspect_enveloped_signature(&at_cap, &["Id"]).is_some(),
+                "total depth == {MAX_ELEMENT_DEPTH} (self_closing={self_closing}) must be accepted"
+            );
+
+            let over_cap = build_sig_doc(max_inner + 1, self_closing);
+            assert!(uppsala::parse(&over_cap).is_err());
+            assert!(
+                inspect_enveloped_signature(&over_cap, &["Id"]).is_none(),
+                "total depth > {MAX_ELEMENT_DEPTH} (self_closing={self_closing}) must return None"
+            );
         }
     }
 }

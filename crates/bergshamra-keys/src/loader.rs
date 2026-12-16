@@ -222,12 +222,12 @@ fn load_private_key_pkcs8_der(der: &[u8]) -> Result<Key, Error> {
         return Ok(key);
     }
 
-    // Try post-quantum (ML-DSA, SLH-DSA)
+    // Try post-quantum (ML-DSA, ML-KEM, SLH-DSA)
     if let Some(key) = try_load_pq_private_key(der) {
         return Ok(key);
     }
 
-    Err(Error::Key("unable to parse PKCS#8 DER private key (tried RSA, P-256, P-384, P-521, DSA, DH, Ed25519, ML-DSA, SLH-DSA)".into()))
+    Err(Error::Key("unable to parse PKCS#8 DER private key (tried RSA, P-256, P-384, P-521, DSA, DH, Ed25519, ML-DSA, ML-KEM, SLH-DSA)".into()))
 }
 
 /// Load keys from a PKCS#12 (.p12/.pfx) file.
@@ -266,7 +266,7 @@ fn load_encrypted_pem(pem_data: &[u8], password: &str) -> Result<Key, Error> {
         }
     }
 
-    Err(Error::Key("failed to decrypt encrypted PKCS#8 PEM (tried RSA, P-256, P-384, P-521, DSA, ML-DSA, SLH-DSA)".into()))
+    Err(Error::Key("failed to decrypt encrypted PKCS#8 PEM (tried RSA, P-256, P-384, P-521, DSA, ML-DSA, ML-KEM, SLH-DSA)".into()))
 }
 
 /// Auto-detect key format and load from PEM data.
@@ -890,10 +890,33 @@ fn parse_asn1_integer(data: &[u8]) -> Result<(Vec<u8>, &[u8]), Error> {
 
 // ── Post-quantum key loading helpers ─────────────────────────────────
 
-/// Try to load a post-quantum private key from PKCS#8 DER bytes.
+/// Decodes the two OCTET STRINGs in OpenSSL's ML-KEM `both` form.
+/// The DER readers require complete consumption both inside and after the
+/// sequence. Seed-only keys use the separate context-specific `[0]` encoding.
+#[cfg(all(feature = "post-quantum", feature = "rustcrypto"))]
+fn decode_ml_kem_both(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    use pkcs8::der::{
+        asn1::{AnyRef, OctetStringRef},
+        Decode, Reader,
+    };
+
+    AnyRef::from_der(bytes)
+        .ok()?
+        .sequence(|reader| {
+            let seed: &OctetStringRef = reader.decode()?;
+            let expanded: &OctetStringRef = reader.decode()?;
+            Ok::<_, pkcs8::der::Error>((seed.as_bytes(), expanded.as_bytes()))
+        })
+        .ok()
+}
+
+/// Try to load a post-quantum private key (ML-DSA, ML-KEM, or SLH-DSA) from PKCS#8 DER bytes.
 ///
-/// Handles both the RustCrypto format (seed in context-specific tag) and the
-/// OpenSSL format (seed in `SEQUENCE { OCTET STRING(seed), ... }`).
+/// Supports both the LAMPS / RustCrypto seed-only `[0]` CHOICE form (via each
+/// crate's `DecodePrivateKey::from_pkcs8_der`) and the OpenSSL `both` form
+/// wrapping `SEQUENCE { OCTET STRING(seed/key), [OCTET STRING(expanded)] }`.
+/// For ML-KEM, the expanded key in the OpenSSL form must match the key
+/// derived from the 64-byte FIPS 203 seed (`d || z`).
 #[cfg(all(feature = "post-quantum", feature = "rustcrypto"))]
 pub fn try_load_pq_private_key(der: &[u8]) -> Option<Key> {
     use bergshamra_crypto::sign::PqAlgorithm;
@@ -933,11 +956,29 @@ pub fn try_load_pq_private_key(der: &[u8]) -> Option<Key> {
                 }
             }
         };
+        (mlkem $paramset:ty, $algo:expr) => {
+            if let Ok(dk) = ml_kem::DecapsulationKey::<$paramset>::from_pkcs8_der(der) {
+                let ek = dk.encapsulation_key();
+                if let Ok(pub_doc) = ek.to_public_key_der() {
+                    return Some(Key::new(
+                        KeyData::PostQuantum {
+                            algorithm: $algo,
+                            private_der: Some(der.to_vec()),
+                            public_der: pub_doc.to_vec(),
+                        },
+                        KeyUsage::Any,
+                    ));
+                }
+            }
+        };
     }
 
     try_standard!(ml ml_dsa::MlDsa44, PqAlgorithm::MlDsa44);
     try_standard!(ml ml_dsa::MlDsa65, PqAlgorithm::MlDsa65);
     try_standard!(ml ml_dsa::MlDsa87, PqAlgorithm::MlDsa87);
+    try_standard!(mlkem ml_kem::MlKem512, PqAlgorithm::MlKem512);
+    try_standard!(mlkem ml_kem::MlKem768, PqAlgorithm::MlKem768);
+    try_standard!(mlkem ml_kem::MlKem1024, PqAlgorithm::MlKem1024);
     try_standard!(slh slh_dsa::Sha2_128f, PqAlgorithm::SlhDsaSha2_128f);
     try_standard!(slh slh_dsa::Sha2_128s, PqAlgorithm::SlhDsaSha2_128s);
     try_standard!(slh slh_dsa::Sha2_192f, PqAlgorithm::SlhDsaSha2_192f);
@@ -952,12 +993,54 @@ pub fn try_load_pq_private_key(der: &[u8]) -> Option<Key> {
     let oid = pki.algorithm.oid;
     let pk_bytes = pki.private_key.as_bytes();
 
-    // Extract the first OCTET STRING from SEQUENCE { OCTET STRING, ... }
-    let inner_bytes = extract_first_octet_string(pk_bytes)?;
+    use const_oid_pq::db::{fips203, fips204, fips205};
 
-    // ML-DSA: seed is always 32 bytes
-    use const_oid_pq::db::fips204;
-    use const_oid_pq::db::fips205;
+    macro_rules! try_ml_kem_from_seed {
+        ($oid_const:expr, $paramset:ty, $algo:expr) => {
+            if oid == $oid_const {
+                use subtle::ConstantTimeEq;
+                let (seed_bytes, expanded) = decode_ml_kem_both(pk_bytes)?;
+                let seed = ml_kem::Seed::try_from(seed_bytes).ok()?;
+                let dk = ml_kem::DecapsulationKey::<$paramset>::from_seed(seed);
+                // Only serialize the legacy representation to validate it.
+                // Compare exact bytes, including the private rejection seed.
+                #[allow(deprecated)]
+                let expected =
+                    zeroize::Zeroizing::new(ml_kem::ExpandedKeyEncoding::to_expanded_bytes(&dk));
+                if !bool::from(expected.as_slice().ct_eq(expanded)) {
+                    return None;
+                }
+                let public = dk.encapsulation_key().to_public_key_der().ok()?;
+                return Some(Key::new(
+                    KeyData::PostQuantum {
+                        algorithm: $algo,
+                        private_der: Some(seed_bytes.to_vec()),
+                        public_der: public.to_vec(),
+                    },
+                    KeyUsage::Any,
+                ));
+            }
+        };
+    }
+
+    try_ml_kem_from_seed!(
+        fips203::ID_ALG_ML_KEM_512,
+        ml_kem::MlKem512,
+        PqAlgorithm::MlKem512
+    );
+    try_ml_kem_from_seed!(
+        fips203::ID_ALG_ML_KEM_768,
+        ml_kem::MlKem768,
+        PqAlgorithm::MlKem768
+    );
+    try_ml_kem_from_seed!(
+        fips203::ID_ALG_ML_KEM_1024,
+        ml_kem::MlKem1024,
+        PqAlgorithm::MlKem1024
+    );
+
+    // The remaining ML-DSA and SLH-DSA loaders use the first OCTET STRING.
+    let inner_bytes = extract_first_octet_string(pk_bytes)?;
 
     macro_rules! try_ml_dsa_from_seed {
         ($oid_const:expr, $paramset:ty, $algo:expr) => {
@@ -1058,13 +1141,14 @@ fn extract_first_octet_string(data: &[u8]) -> Option<&[u8]> {
     if data.first() != Some(&0x30) {
         return None;
     }
-    let (_, seq_content) = parse_asn1_length(&data[1..])?;
+    let (seq_len, seq_rest) = parse_asn1_length(&data[1..])?;
+    let seq_content = seq_rest.get(..seq_len)?;
     // First element should be OCTET STRING (0x04)
     if seq_content.first() != Some(&0x04) {
         return None;
     }
     let (octet_len, octet_content) = parse_asn1_length(&seq_content[1..])?;
-    Some(&octet_content[..octet_len])
+    octet_content.get(..octet_len)
 }
 
 /// Parse an ASN.1 length and return (length, rest_of_data).
@@ -1133,9 +1217,28 @@ pub fn try_load_pq_public_key(spki_der: &[u8]) -> Option<Key> {
         };
     }
 
+    macro_rules! try_ml_kem {
+        ($paramset:ty, $algo:expr) => {
+            if ml_kem::EncapsulationKey::<$paramset>::from_public_key_der(spki_der).is_ok() {
+                return Some(Key::new(
+                    KeyData::PostQuantum {
+                        algorithm: $algo,
+                        private_der: None,
+                        public_der: spki_der.to_vec(),
+                    },
+                    KeyUsage::Encrypt,
+                ));
+            }
+        };
+    }
+
     try_ml_dsa!(ml_dsa::MlDsa44, PqAlgorithm::MlDsa44);
     try_ml_dsa!(ml_dsa::MlDsa65, PqAlgorithm::MlDsa65);
     try_ml_dsa!(ml_dsa::MlDsa87, PqAlgorithm::MlDsa87);
+
+    try_ml_kem!(ml_kem::MlKem512, PqAlgorithm::MlKem512);
+    try_ml_kem!(ml_kem::MlKem768, PqAlgorithm::MlKem768);
+    try_ml_kem!(ml_kem::MlKem1024, PqAlgorithm::MlKem1024);
 
     try_slh_dsa!(slh_dsa::Sha2_128f, PqAlgorithm::SlhDsaSha2_128f);
     try_slh_dsa!(slh_dsa::Sha2_128s, PqAlgorithm::SlhDsaSha2_128s);
@@ -1155,6 +1258,21 @@ pub fn try_load_pq_private_key(_der: &[u8]) -> Option<Key> {
 #[cfg(not(all(feature = "post-quantum", feature = "rustcrypto")))]
 pub fn try_load_pq_public_key(_spki_der: &[u8]) -> Option<Key> {
     None
+}
+
+/// Generate a fresh ML-KEM (FIPS 203) key pair for the requested parameter set.
+///
+/// Returns a [`Key`] with [`KeyUsage::Any`] backed by [`kryptering::SoftwareKey`],
+/// containing both the decapsulation seed and the SPKI-encoded encapsulation key.
+/// On providers without ML-KEM support (e.g. `aws-lc`), returns
+/// [`Error::UnsupportedAlgorithm`].
+#[cfg(feature = "post-quantum")]
+pub fn generate_ml_kem_key(variant: kryptering::MlKemVariant) -> Result<Key, Error> {
+    let software_key = bergshamra_crypto::kem::generate_key(variant)?;
+    Ok(Key::new(
+        crate::key::KeyData::from_software_key(software_key),
+        KeyUsage::Any,
+    ))
 }
 
 #[cfg(test)]
@@ -1602,5 +1720,239 @@ mod tests {
 
         let found = mgr.find_x25519().expect("should find X25519 key");
         assert_eq!(found.data.algorithm_name(), "X25519");
+    }
+
+    #[cfg(feature = "post-quantum")]
+    #[test]
+    fn test_ml_kem_load_lamps_pkcs8_and_spki_all_variants() {
+        use pkcs8::{EncodePrivateKey as _, EncodePublicKey as _};
+
+        macro_rules! check_variant {
+            ($params:ty, $expected_variant:expr, $expected_name:expr) => {{
+                let seed = ml_kem::Seed::from([0x42u8; 64]);
+                let dk = ml_kem::DecapsulationKey::<$params>::from_seed(seed);
+                let expected_alg = kryptering::KeyAlgorithm::PostQuantum(
+                    kryptering::PqAlgorithm::MlKem($expected_variant),
+                );
+                let pkcs8_der = dk.to_pkcs8_der().expect("encode LAMPS PKCS#8 DER");
+                let pkcs8_pem = dk
+                    .to_pkcs8_pem(pkcs8::LineEnding::LF)
+                    .expect("encode LAMPS PKCS#8 PEM");
+                let spki_der = dk
+                    .encapsulation_key()
+                    .to_public_key_der()
+                    .expect("encode SPKI DER");
+                let spki_pem = dk
+                    .encapsulation_key()
+                    .to_public_key_pem(pkcs8::LineEnding::LF)
+                    .expect("encode SPKI PEM");
+
+                // Load LAMPS [0] seed-only PKCS#8 DER
+                let priv_from_der = load_private_key_pkcs8_der(pkcs8_der.as_bytes())
+                    .expect("load LAMPS PKCS#8 DER");
+                assert_eq!(priv_from_der.data.algorithm(), expected_alg);
+                assert_eq!(priv_from_der.algorithm_name(), $expected_name);
+                assert!(priv_from_der.has_private_key());
+                assert_eq!(
+                    priv_from_der.to_spki_der().as_deref(),
+                    Some(spki_der.as_bytes())
+                );
+                assert!(priv_from_der.software_key().unwrap().is_some());
+
+                // Load LAMPS [0] seed-only PKCS#8 PEM
+                let priv_from_pem =
+                    load_pem_auto(pkcs8_pem.as_bytes(), None).expect("load LAMPS PKCS#8 PEM");
+                assert_eq!(priv_from_pem.data.algorithm(), expected_alg);
+                assert!(priv_from_pem.has_private_key());
+
+                // Load SPKI DER & PEM
+                let pub_from_der =
+                    load_spki_der(spki_der.as_bytes()).expect("load ML-KEM SPKI DER");
+                assert_eq!(pub_from_der.data.algorithm(), expected_alg);
+                assert!(!pub_from_der.has_private_key());
+                assert_eq!(pub_from_der.usage, KeyUsage::Encrypt);
+
+                let pub_from_pem =
+                    load_spki_pem(spki_pem.as_bytes()).expect("load ML-KEM SPKI PEM");
+                assert_eq!(pub_from_pem.data.algorithm(), expected_alg);
+                assert!(!pub_from_pem.has_private_key());
+                assert_eq!(pub_from_pem.usage, KeyUsage::Encrypt);
+            }};
+        }
+
+        check_variant!(
+            ml_kem::MlKem512,
+            kryptering::MlKemVariant::MlKem512,
+            "ML-KEM-512"
+        );
+        check_variant!(
+            ml_kem::MlKem768,
+            kryptering::MlKemVariant::MlKem768,
+            "ML-KEM-768"
+        );
+        check_variant!(
+            ml_kem::MlKem1024,
+            kryptering::MlKemVariant::MlKem1024,
+            "ML-KEM-1024"
+        );
+    }
+
+    #[cfg(feature = "post-quantum")]
+    #[test]
+    fn test_ml_kem_load_openssl_fixtures_all_variants() {
+        let dir = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test-data/keys/ml-kem"
+        ));
+        for (slug, variant, expected_name) in [
+            (
+                "ml-kem-512",
+                kryptering::MlKemVariant::MlKem512,
+                "ML-KEM-512",
+            ),
+            (
+                "ml-kem-768",
+                kryptering::MlKemVariant::MlKem768,
+                "ML-KEM-768",
+            ),
+            (
+                "ml-kem-1024",
+                kryptering::MlKemVariant::MlKem1024,
+                "ML-KEM-1024",
+            ),
+        ] {
+            let expected_alg =
+                kryptering::KeyAlgorithm::PostQuantum(kryptering::PqAlgorithm::MlKem(variant));
+
+            // OpenSSL SEQUENCE { OCTET STRING(64-byte seed), OCTET STRING(expanded) } PEM & DER
+            let priv_pem = load_key_file(&dir.join(format!("{slug}-key.pem")))
+                .unwrap_or_else(|e| panic!("{slug}: load OpenSSL PEM: {e}"));
+            let priv_der = load_key_file(&dir.join(format!("{slug}-key.der")))
+                .unwrap_or_else(|e| panic!("{slug}: load OpenSSL DER: {e}"));
+            let enc_pem = load_key_file_with_password(
+                &dir.join(format!("{slug}-key.p8-pem")),
+                Some("secret123"),
+            )
+            .unwrap_or_else(|e| panic!("{slug}: load encrypted PKCS#8 PEM: {e}"));
+            let pub_pem = load_key_file(&dir.join(format!("{slug}-pubkey.pem")))
+                .unwrap_or_else(|e| panic!("{slug}: load SPKI PEM: {e}"));
+            let pub_der = load_key_file(&dir.join(format!("{slug}-pubkey.der")))
+                .unwrap_or_else(|e| panic!("{slug}: load SPKI DER: {e}"));
+
+            for key in [&priv_pem, &priv_der, &enc_pem] {
+                assert_eq!(key.data.algorithm(), expected_alg);
+                assert_eq!(key.algorithm_name(), expected_name);
+                assert!(key.has_private_key());
+                assert_eq!(key.to_spki_der(), pub_der.to_spki_der());
+                assert!(key.software_key().expect("import private").is_some());
+            }
+
+            for key in [&pub_pem, &pub_der] {
+                assert_eq!(key.data.algorithm(), expected_alg);
+                assert_eq!(key.algorithm_name(), expected_name);
+                assert!(!key.has_private_key());
+                assert_eq!(key.usage, KeyUsage::Encrypt);
+                assert!(key.software_key().expect("import public").is_some());
+            }
+
+            // Wrong password on encrypted PKCS#8 must fail
+            assert!(
+                load_key_file_with_password(&dir.join(format!("{slug}-key.p8-pem")), Some("wrong"))
+                    .is_err(),
+                "{slug}: wrong password must fail"
+            );
+        }
+    }
+
+    #[cfg(feature = "post-quantum")]
+    #[test]
+    fn test_ml_kem_reject_malformed_seed_and_truncated_asn1() {
+        use pkcs8::der::{asn1::OctetStringRef, Encode};
+
+        // Construct a PKCS#8 PrivateKeyInfo with ML-KEM-768 OID and a 32-byte seed (instead of 64)
+        let bad_inner = {
+            let mut v = vec![0x30, 0x22, 0x04, 0x20];
+            v.extend_from_slice(&[0xAA; 32]);
+            v
+        };
+        let alg_id = pkcs8::spki::AlgorithmIdentifierRef {
+            oid: const_oid_pq::db::fips203::ID_ALG_ML_KEM_768,
+            parameters: None,
+        };
+        let pki = pkcs8::PrivateKeyInfoRef::new(alg_id, OctetStringRef::new(&bad_inner).unwrap());
+        let bad_der = pki.to_der().expect("encode malformed PKCS#8");
+        assert!(
+            try_load_pq_private_key(&bad_der).is_none(),
+            "32-byte seed must be rejected for ML-KEM"
+        );
+
+        // Truncated ASN.1 length inside SEQUENCE must not panic
+        assert!(extract_first_octet_string(&[0x30, 0x10, 0x04, 0x40, 0x01]).is_none());
+        assert!(extract_first_octet_string(&[0x30, 0x04, 0x04, 0x40, 0x01, 0x02]).is_none());
+    }
+
+    /// The OpenSSL "both" form must contain exactly the seed and its matching
+    /// expanded key. Keep the outer PKCS#8 valid to exercise the inner decoder.
+    #[cfg(feature = "post-quantum")]
+    #[test]
+    fn test_ml_kem_openssl_requires_complete_consistent_key() {
+        use pkcs8::der::{asn1::OctetStringRef, Decode, Encode};
+
+        let der = include_bytes!("../../../test-data/keys/ml-kem/ml-kem-768-key.der");
+        let pki = pkcs8::PrivateKeyInfoRef::from_der(der).expect("OpenSSL fixture");
+        let check_rejected = |inner: &[u8]| {
+            let key = pkcs8::PrivateKeyInfoRef::new(
+                pki.algorithm,
+                OctetStringRef::new(inner).expect("inner key"),
+            );
+            let malformed = key.to_der().expect("encode PKCS#8");
+            assert!(try_load_pq_private_key(&malformed).is_none());
+        };
+
+        let mut inner = pki.private_key.as_bytes().to_vec();
+        let last = inner.last_mut().expect("expanded key");
+        *last ^= 1;
+        check_rejected(&inner);
+        *inner.last_mut().expect("expanded key") ^= 1;
+        inner.extend_from_slice(&[0x05, 0x00]);
+        check_rejected(&inner);
+
+        // A 64-byte seed followed by a missing, truncated, or short expanded key.
+        for suffix in [&[][..], &[0x04, 0x02, 0x01], &[0x04, 0x01, 0x00]] {
+            let mut inner = vec![0x30, 66 + suffix.len() as u8, 0x04, 64];
+            inner.extend_from_slice(&[0x42; 64]);
+            inner.extend_from_slice(suffix);
+            check_rejected(&inner);
+        }
+    }
+
+    #[cfg(feature = "post-quantum")]
+    #[test]
+    fn test_generate_ml_kem_key_roundtrip() {
+        for (variant, expected_name, expected_spki_min) in [
+            (kryptering::MlKemVariant::MlKem512, "ML-KEM-512", 800usize),
+            (kryptering::MlKemVariant::MlKem768, "ML-KEM-768", 1184usize),
+            (
+                kryptering::MlKemVariant::MlKem1024,
+                "ML-KEM-1024",
+                1568usize,
+            ),
+        ] {
+            let key = generate_ml_kem_key(variant).expect("generate ML-KEM key");
+            assert_eq!(
+                key.data.algorithm(),
+                kryptering::KeyAlgorithm::PostQuantum(kryptering::PqAlgorithm::MlKem(variant))
+            );
+            assert_eq!(key.algorithm_name(), expected_name);
+            assert!(key.has_private_key());
+            let spki = key.to_spki_der().expect("SPKI DER");
+            assert!(spki.len() > expected_spki_min);
+
+            // Re-loading the exported SPKI must produce a public-only key of the same variant
+            let reloaded_pub = load_spki_der(&spki).expect("reload generated SPKI");
+            assert_eq!(reloaded_pub.data.algorithm(), key.data.algorithm());
+            assert!(!reloaded_pub.has_private_key());
+            assert_eq!(reloaded_pub.usage, KeyUsage::Encrypt);
+        }
     }
 }

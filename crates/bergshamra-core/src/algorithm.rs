@@ -151,6 +151,16 @@ pub const RSA_PKCS1: &str = "http://www.w3.org/2001/04/xmlenc#rsa-1_5";
 pub const RSA_OAEP: &str = "http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p";
 pub const RSA_OAEP_ENC11: &str = "http://www.w3.org/2009/xmlenc11#rsa-oaep";
 
+// ── ML-KEM (FIPS-203) key encapsulation algorithms ─────────────────────
+// Defined in draft-eastlake-rfc9231bis-xmlsec-uris, section 3.6.9.
+
+/// ML-KEM-512 (FIPS 203, NIST security category 1) key encapsulation URI.
+pub const ML_KEM_512: &str = "http://www.w3.org/2026/08/xmldsig-more#ml-kem-512";
+/// ML-KEM-768 (FIPS 203, NIST security category 3) key encapsulation URI.
+pub const ML_KEM_768: &str = "http://www.w3.org/2026/08/xmldsig-more#ml-kem-768";
+/// ML-KEM-1024 (FIPS 203, NIST security category 5) key encapsulation URI.
+pub const ML_KEM_1024: &str = "http://www.w3.org/2026/08/xmldsig-more#ml-kem-1024";
+
 // ── MGF algorithms ───────────────────────────────────────────────────
 
 pub const MGF1_SHA1: &str = "http://www.w3.org/2009/xmlenc11#mgf1sha1";
