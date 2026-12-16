@@ -4701,4 +4701,60 @@ mod tests {
 
         assert_eq!(shared_signer.calls.load(Ordering::SeqCst), 8);
     }
+
+    /// Regression: `sign_enveloped_document_with_node` must validate an injected
+    /// HSM signer's algorithm before mutating the caller's document or invoking
+    /// the signer.
+    #[test]
+    fn sign_enveloped_document_with_node_mismatch_leaves_document_unchanged() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingSigner {
+            alg: kryptering::SignatureAlgorithm,
+            calls: AtomicUsize,
+        }
+
+        impl kryptering::Signer for CountingSigner {
+            fn algorithm(&self) -> kryptering::SignatureAlgorithm {
+                self.alg
+            }
+
+            fn sign(&self, _data: &[u8]) -> kryptering::Result<Vec<u8>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                unreachable!("mismatched signer must never be invoked")
+            }
+        }
+
+        let signer = Arc::new(CountingSigner {
+            alg: kryptering::SignatureAlgorithm::Hmac(kryptering::HashAlgorithm::Sha256),
+            calls: AtomicUsize::new(0),
+        });
+        let ctx = DsigContext::new(bergshamra_keys::KeysManager::new())
+            .with_shared_hsm_signer(Arc::clone(&signer));
+
+        let mut doc = uppsala::parse(r#"<Root Id="r1"><Data>unchanged</Data></Root>"#)
+            .expect("parse document");
+        let before = doc.to_xml();
+
+        let mismatch_opts = EnvelopedSignatureOptions::new(
+            Some("r1"),
+            algorithm::RSA_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            Some("<ds:KeyInfo/>"),
+        );
+        let err = sign_enveloped_document_with_node(&ctx, &mut doc, mismatch_opts)
+            .expect_err("mismatched HSM signer must fail fast");
+        assert!(
+            matches!(err, Error::UnsupportedAlgorithm(_)),
+            "expected UnsupportedAlgorithm, got {err:?}"
+        );
+        assert_eq!(
+            doc.to_xml(),
+            before,
+            "document must remain unchanged when HSM signer algorithm mismatches"
+        );
+        assert_eq!(signer.calls.load(Ordering::SeqCst), 0);
+    }
 }
