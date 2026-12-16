@@ -9,6 +9,7 @@
 pub mod cipher;
 pub mod digest;
 pub mod kdf;
+pub mod kem;
 pub mod keyagreement;
 pub mod keytransport;
 pub mod keywrap;

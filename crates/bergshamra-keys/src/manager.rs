@@ -131,6 +131,32 @@ impl KeysManager {
         })
     }
 
+    /// Find the first ML-KEM key matching the requested parameter set.
+    ///
+    /// Returns either a public-only encapsulation key or a full key pair;
+    /// callers performing decapsulation should use [`Self::find_ml_kem_private`].
+    #[cfg(feature = "post-quantum")]
+    pub fn find_ml_kem(&self, variant: kryptering::MlKemVariant) -> Option<&Key> {
+        let expected =
+            kryptering::KeyAlgorithm::PostQuantum(kryptering::PqAlgorithm::MlKem(variant));
+        self.keys
+            .iter()
+            .find(|key| key.data.algorithm() == expected)
+    }
+
+    /// Find the first ML-KEM key with private material matching the requested parameter set.
+    ///
+    /// Distinguishes strictly between ML-KEM-512, ML-KEM-768, and ML-KEM-1024
+    /// and ignores public-only encapsulation keys.
+    #[cfg(feature = "post-quantum")]
+    pub fn find_ml_kem_private(&self, variant: kryptering::MlKemVariant) -> Option<&Key> {
+        let expected =
+            kryptering::KeyAlgorithm::PostQuantum(kryptering::PqAlgorithm::MlKem(variant));
+        self.keys
+            .iter()
+            .find(|key| key.data.algorithm() == expected && key.has_private_key())
+    }
+
     /// Find the first DH key.
     pub fn find_dh(&self) -> Option<&Key> {
         self.keys
@@ -258,5 +284,47 @@ mod tests {
 
         manager.add_keys(["a", "b", "c"].into_iter().map(hmac_key));
         assert_eq!(manager.len(), 3);
+    }
+
+    #[cfg(all(feature = "post-quantum", feature = "rustcrypto"))]
+    #[test]
+    fn find_ml_kem_distinguishes_variants_and_private_presence() {
+        use kryptering::MlKemVariant;
+
+        let priv512 = crate::loader::generate_ml_kem_key(MlKemVariant::MlKem512)
+            .expect("generate ML-KEM-512")
+            .with_name("priv-512");
+        let priv768 = crate::loader::generate_ml_kem_key(MlKemVariant::MlKem768)
+            .expect("generate ML-KEM-768")
+            .with_name("priv-768");
+        let pub768_spki = priv768.to_spki_der().expect("SPKI 768");
+        let pub768 = crate::loader::load_spki_der(&pub768_spki)
+            .expect("load SPKI 768")
+            .with_name("pub-768");
+
+        let mut mgr = KeysManager::new();
+        mgr.add_key(pub768);
+        mgr.add_key(priv512);
+        mgr.add_key(priv768);
+
+        assert_eq!(
+            mgr.find_ml_kem(MlKemVariant::MlKem768)
+                .and_then(|k| k.name.as_deref()),
+            Some("pub-768"),
+            "find_ml_kem should match public-only key first"
+        );
+        assert_eq!(
+            mgr.find_ml_kem_private(MlKemVariant::MlKem768)
+                .and_then(|k| k.name.as_deref()),
+            Some("priv-768"),
+            "find_ml_kem_private must skip public-only keys"
+        );
+        assert_eq!(
+            mgr.find_ml_kem_private(MlKemVariant::MlKem512)
+                .and_then(|k| k.name.as_deref()),
+            Some("priv-512")
+        );
+        assert!(mgr.find_ml_kem(MlKemVariant::MlKem1024).is_none());
+        assert!(mgr.find_ml_kem_private(MlKemVariant::MlKem1024).is_none());
     }
 }

@@ -27,3 +27,4 @@ bergshamra-crypto.workspace = true
 base64.workspace = true
 uppsala.workspace = true
 kryptering.workspace = true
+zeroize.workspace = true

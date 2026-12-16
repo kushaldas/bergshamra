@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Post-quantum ML-KEM (FIPS 203) key encapsulation** on the `rustcrypto` +
+  `post-quantum` provider for `ML-KEM-512`, `ML-KEM-768`, and `ML-KEM-1024`,
+  achieving wire-level interoperability with
+  `draft-eastlake-rfc9231bis-xmlsec-uris` (§3.6.9) and `xmlsec` 1.3.12:
+  - Added `algorithm::ML_KEM_512`, `ML_KEM_768`, and `ML_KEM_1024` URIs in
+    `bergshamra-core`.
+  - Added `bergshamra_crypto::kem` (`is_ml_kem_uri`, `variant_from_uri`,
+    `uri_for_variant`, `encapsulate`, `decapsulate`,
+    `derive_cek_from_shared_secret`, `generate_key`) with `Zeroizing` secret
+    handling and `#[cfg(not(feature = "post-quantum"))]` stubs; extended
+    `PqAlgorithm` with `MlKem512`/`MlKem768`/`MlKem1024`.
+  - Added ML-KEM key loading in `bergshamra-keys` for LAMPS `[0]` seed-only
+    PKCS#8, OpenSSL `SEQUENCE { seed, expanded }` PKCS#8, encrypted PKCS#8
+    (PBES2), SPKI PEM/DER, and inline `<dsig11:DEREncodedKeyValue>`, plus
+    `generate_ml_kem_key` and `KeysManager::{find_ml_kem, find_ml_kem_private}`.
+  - Added direct `<xenc:EncryptedKey>` ML-KEM encapsulation and decapsulation
+    in `bergshamra-enc` (for AES-128/192/256-GCM, AES-128/192/256-CBC, and
+    3DES-CBC) with fail-closed multi-recipient rejection and strict `<KeyName>`
+    and parameter-set checks.
+  - Added XML-DSig `<ds:KeyInfo><xenc:EncryptedKey>` ML-KEM HMAC key
+    encapsulation and decapsulation in `bergshamra-dsig`.
+  - Documented design and security considerations (including FIPS 203 §7.3
+    implicit rejection) in `docs/adr/0017-ml-kem-key-transport.md`.
+
 ## 0.12.3 [2026-12-15]
 
 ### Performance

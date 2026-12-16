@@ -151,6 +151,8 @@
 
 pub mod context;
 mod digest_sink;
+#[cfg(test)]
+mod ml_kem_tests;
 pub mod sign;
 pub mod verify;
 mod wrapper;

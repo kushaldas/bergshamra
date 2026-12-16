@@ -8,6 +8,7 @@
 use crate::context::EncContext;
 use bergshamra_core::{algorithm, ns, Error};
 use uppsala::{Document, NodeId, XmlWriter};
+use zeroize::Zeroizing;
 
 /// Encrypt XML data using a template.
 ///
@@ -32,16 +33,7 @@ pub fn encrypt(ctx: &EncContext, template_xml: &str, data: &[u8]) -> Result<Stri
         .get_attribute(ns::attr::ALGORITHM)
         .ok_or_else(|| Error::MissingAttribute("Algorithm on EncryptionMethod".into()))?;
 
-    // Resolve encryption key
-    let key_bytes = resolve_encryption_key(ctx, &doc, enc_data_id, enc_uri)?;
-
-    // Encrypt the data
     let cipher_alg = bergshamra_crypto::cipher::from_uri(enc_uri)?;
-    let ciphertext = cipher_alg.encrypt(&key_bytes, data)?;
-
-    use base64::Engine;
-    let engine = base64::engine::general_purpose::STANDARD;
-    let cipher_b64 = engine.encode(&ciphertext);
 
     // Replace empty CipherValue in EncryptedData using node range
     let cipher_data_id = find_child_element(&doc, enc_data_id, ns::ENC, ns::node::CIPHER_DATA)
@@ -49,8 +41,72 @@ pub fn encrypt(ctx: &EncContext, template_xml: &str, data: &[u8]) -> Result<Stri
     let cipher_value_id = find_child_element(&doc, cipher_data_id, ns::ENC, ns::node::CIPHER_VALUE)
         .ok_or_else(|| Error::MissingElement("CipherValue".into()))?;
 
+    // Direct ML-KEM key encapsulation generates (kem_ciphertext, shared_secret)
+    // instead of wrapping a caller-supplied CEK. Handle it before generating a
+    // random session key so the encapsulated shared secret is used directly as
+    // the content-encryption key.
+    if let Some((ek_node_id, ek_uri, ek_cv_id)) = find_ml_kem_encrypted_key(&doc, enc_data_id)? {
+        let expected_cek_len = cek_length_for_algorithm(enc_uri)?;
+        let (kem_ciphertext, key_bytes) =
+            encapsulate_ml_kem_key(ctx, &doc, ek_node_id, ek_uri, expected_cek_len)?;
+
+        let ciphertext = cipher_alg.encrypt(&key_bytes, data)?;
+
+        use base64::Engine;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let cipher_b64 = engine.encode(&ciphertext);
+        let ek_b64 = engine.encode(&kem_ciphertext);
+
+        let ed_cv_range = doc.node_range(cipher_value_id).unwrap();
+        let ek_cv_range = doc.node_range(ek_cv_id).unwrap();
+        let ed_replacement = format_cipher_value_replacement(
+            &template_xml[ed_cv_range.start..ed_cv_range.end],
+            &cipher_b64,
+        );
+        let ek_replacement = format_cipher_value_replacement(
+            &template_xml[ek_cv_range.start..ek_cv_range.end],
+            &ek_b64,
+        );
+
+        let mut replacements = vec![(ed_cv_range, ed_replacement), (ek_cv_range, ek_replacement)];
+        replacements.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+
+        let mut result = template_xml.to_owned();
+        for (range, replacement) in replacements {
+            result.replace_range(range, &replacement);
+        }
+        return Ok(result);
+    }
+
+    // Resolve encryption key
+    let key_bytes = Zeroizing::new(resolve_encryption_key(ctx, &doc, enc_data_id, enc_uri)?);
+
+    // Encrypt the data
+    let ciphertext = cipher_alg.encrypt(&key_bytes, data)?;
+
+    use base64::Engine;
+    let engine = base64::engine::general_purpose::STANDARD;
+    let cipher_b64 = engine.encode(&ciphertext);
+
     let cv_range = doc.node_range(cipher_value_id).unwrap();
-    let cv_xml = &template_xml[cv_range.start..cv_range.end];
+    let replacement =
+        format_cipher_value_replacement(&template_xml[cv_range.start..cv_range.end], &cipher_b64);
+
+    let mut result = String::with_capacity(template_xml.len() + cipher_b64.len());
+    result.push_str(&template_xml[..cv_range.start]);
+    result.push_str(&replacement);
+    result.push_str(&template_xml[cv_range.end..]);
+
+    // Handle EncryptedKey if present
+    result = encrypt_session_key(ctx, &result, enc_uri, &key_bytes)?;
+
+    Ok(result)
+}
+
+/// Format a `<CipherValue>` replacement element containing `content_b64`,
+/// preserving any namespace prefix from the original template tag unless that
+/// tag itself declared the prefix.
+fn format_cipher_value_replacement(cv_xml: &str, content_b64: &str) -> String {
     let prefix = extract_prefix(cv_xml, "CipherValue");
     let effective_prefix = if !prefix.is_empty() {
         let ns_decl = format!("xmlns:{prefix}=");
@@ -65,19 +121,178 @@ pub fn encrypt(ctx: &EncContext, template_xml: &str, data: &[u8]) -> Result<Stri
     let tag = pname(effective_prefix, "CipherValue");
     let mut w = XmlWriter::new();
     w.start_element(&tag, &[]);
-    w.text(&cipher_b64);
+    w.text(content_b64);
     w.end_element(&tag);
-    let replacement = w.into_string();
+    w.into_string()
+}
 
-    let mut result = String::with_capacity(template_xml.len() + cipher_b64.len());
-    result.push_str(&template_xml[..cv_range.start]);
-    result.push_str(&replacement);
-    result.push_str(&template_xml[cv_range.end..]);
+/// Inspect `<EncryptedData><ds:KeyInfo>` for a direct ML-KEM `<EncryptedKey>`.
+///
+/// Fails closed if an ML-KEM `<EncryptedKey>` appears alongside any other
+/// `<EncryptedKey>` under the same `<KeyInfo>`, because each ML-KEM
+/// encapsulation yields an independent random shared secret and cannot directly
+/// share one CEK across multiple recipients.
+fn find_ml_kem_encrypted_key<'a>(
+    doc: &'a Document<'a>,
+    enc_data_id: NodeId,
+) -> Result<Option<(NodeId, &'a str, NodeId)>, Error> {
+    let Some(ki_id) = find_child_element(doc, enc_data_id, ns::DSIG, ns::node::KEY_INFO) else {
+        return Ok(None);
+    };
 
-    // Handle EncryptedKey if present
-    result = encrypt_session_key(ctx, &result, enc_uri, &key_bytes)?;
+    let mut encrypted_keys = Vec::new();
+    let mut ml_kem_ek: Option<(NodeId, &'a str, NodeId)> = None;
 
-    Ok(result)
+    for child_id in doc.children(ki_id) {
+        let Some(elem) = doc.element(child_id) else {
+            continue;
+        };
+        let child_ns = elem.name.namespace_uri.as_deref().unwrap_or("");
+        let child_local = &*elem.name.local_name;
+        if child_ns != ns::ENC || child_local != ns::node::ENCRYPTED_KEY {
+            continue;
+        }
+        encrypted_keys.push(child_id);
+
+        let Some(ek_method_id) =
+            find_child_element(doc, child_id, ns::ENC, ns::node::ENCRYPTION_METHOD)
+        else {
+            continue;
+        };
+        let Some(ek_uri) = doc
+            .element(ek_method_id)
+            .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
+        else {
+            continue;
+        };
+
+        if bergshamra_crypto::kem::is_ml_kem_uri(ek_uri) {
+            if ml_kem_ek.is_some() {
+                return Err(Error::Crypto(
+                    "multi-recipient encryption with direct ML-KEM EncryptedKey is not supported"
+                        .into(),
+                ));
+            }
+            let cipher_data_id = find_child_element(doc, child_id, ns::ENC, ns::node::CIPHER_DATA)
+                .ok_or_else(|| Error::MissingElement("CipherData on EncryptedKey".into()))?;
+            let cipher_value_id =
+                find_child_element(doc, cipher_data_id, ns::ENC, ns::node::CIPHER_VALUE)
+                    .ok_or_else(|| Error::MissingElement("CipherValue on EncryptedKey".into()))?;
+            let cv_text = doc.text_content_deep(cipher_value_id);
+            if !cv_text.trim().is_empty() {
+                return Err(Error::Crypto(
+                    "ML-KEM EncryptedKey template must have an empty CipherValue".into(),
+                ));
+            }
+            ml_kem_ek = Some((child_id, ek_uri, cipher_value_id));
+        }
+    }
+
+    if ml_kem_ek.is_some() && encrypted_keys.len() > 1 {
+        return Err(Error::Crypto(
+            "multi-recipient encryption with direct ML-KEM EncryptedKey is not supported".into(),
+        ));
+    }
+
+    Ok(ml_kem_ek)
+}
+
+/// Encapsulate a fresh ML-KEM shared secret to the recipient key referenced by
+/// `ek_node_id` and size it to `expected_cek_len` bytes for content encryption.
+///
+/// Both the intermediate 32-byte FIPS 203 shared secret and the returned CEK
+/// are held in [`Zeroizing`] buffers so secret key material is wiped on drop.
+#[cfg(feature = "post-quantum")]
+fn encapsulate_ml_kem_key(
+    ctx: &EncContext,
+    doc: &Document<'_>,
+    ek_node_id: NodeId,
+    ek_uri: &str,
+    expected_cek_len: usize,
+) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), Error> {
+    let variant = bergshamra_crypto::kem::variant_from_uri(ek_uri)?;
+    let public_key = resolve_encrypted_key_ml_kem(ctx, doc, ek_node_id, variant)?;
+    let (kem_ciphertext, shared_secret) = bergshamra_crypto::kem::encapsulate(ek_uri, &public_key)?;
+    let cek =
+        bergshamra_crypto::kem::derive_cek_from_shared_secret(&shared_secret, expected_cek_len)?;
+    Ok((kem_ciphertext, cek))
+}
+
+#[cfg(not(feature = "post-quantum"))]
+fn encapsulate_ml_kem_key(
+    _ctx: &EncContext,
+    _doc: &Document<'_>,
+    _ek_node_id: NodeId,
+    ek_uri: &str,
+    _expected_cek_len: usize,
+) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), Error> {
+    Err(Error::UnsupportedAlgorithm(format!(
+        "ML-KEM requires the post-quantum feature: {ek_uri}"
+    )))
+}
+
+/// Resolve the recipient ML-KEM public key for an `<EncryptedKey>` element.
+///
+/// Lookup order:
+/// 1. `<ds:KeyName>` inside `<EncryptedKey><ds:KeyInfo>` — strictly matched by
+///    name and exact [`kryptering::MlKemVariant`] (fails closed if missing or mismatched).
+/// 2. Inline `<dsig11:DEREncodedKeyValue>` — decoded as SPKI DER and checked
+///    against the exact parameter set.
+/// 3. Fallback to [`bergshamra_keys::KeysManager::find_ml_kem`] for the variant
+///    when neither hint is present.
+#[cfg(feature = "post-quantum")]
+fn resolve_encrypted_key_ml_kem(
+    ctx: &EncContext,
+    doc: &Document<'_>,
+    enc_key_id: NodeId,
+    variant: kryptering::MlKemVariant,
+) -> Result<kryptering::SoftwareKey, Error> {
+    let expected_alg =
+        kryptering::KeyAlgorithm::PostQuantum(kryptering::PqAlgorithm::MlKem(variant));
+
+    if let Some(ki_id) = find_child_element(doc, enc_key_id, ns::DSIG, ns::node::KEY_INFO) {
+        if let Some(key_name_id) = find_child_element(doc, ki_id, ns::DSIG, ns::node::KEY_NAME) {
+            let name = doc.text_content_deep(key_name_id);
+            let name = name.trim();
+            if !name.is_empty() {
+                let key = ctx
+                    .keys_manager
+                    .find_by_name(name)
+                    .ok_or_else(|| Error::KeyNotFound(format!("ML-KEM key '{name}' not found")))?;
+                if key.data.algorithm() != expected_alg {
+                    return Err(Error::Key(format!(
+                        "key '{name}' has algorithm {}, expected {}",
+                        key.algorithm_name(),
+                        variant.name()
+                    )));
+                }
+                return required_software_key(key);
+            }
+        }
+
+        if find_child_element(doc, ki_id, ns::DSIG11, ns::node::DER_ENCODED_KEY_VALUE).is_some() {
+            let key = bergshamra_keys::keyinfo::extract_key_value(ki_id, doc).ok_or_else(|| {
+                Error::Key(format!(
+                    "failed to parse inline DEREncodedKeyValue for {}",
+                    variant.name()
+                ))
+            })?;
+            if key.data.algorithm() != expected_alg {
+                return Err(Error::Key(format!(
+                    "inline DEREncodedKeyValue has algorithm {}, expected {}",
+                    key.algorithm_name(),
+                    variant.name()
+                )));
+            }
+            return required_software_key(&key);
+        }
+    }
+
+    let key = ctx
+        .keys_manager
+        .find_ml_kem(variant)
+        .ok_or_else(|| Error::Key(format!("no {} key for EncryptedKey", variant.name())))?;
+    required_software_key(key)
 }
 
 /// Resolve the encryption key — either from the manager or generate a session key.
@@ -149,20 +364,22 @@ fn resolve_encryption_key(
     }
 }
 
+/// Determine the content-encryption key size in bytes for the given cipher URI.
+fn cek_length_for_algorithm(enc_uri: &str) -> Result<usize, Error> {
+    match enc_uri {
+        algorithm::AES128_CBC | algorithm::AES128_GCM => Ok(16),
+        algorithm::AES192_CBC | algorithm::AES192_GCM => Ok(24),
+        algorithm::AES256_CBC | algorithm::AES256_GCM => Ok(32),
+        algorithm::TRIPLEDES_CBC => Ok(24),
+        _ => Err(Error::UnsupportedAlgorithm(format!(
+            "cannot determine key size for: {enc_uri}"
+        ))),
+    }
+}
+
 /// Generate a random session key for the given cipher algorithm.
 fn generate_session_key(enc_uri: &str) -> Result<Vec<u8>, Error> {
-    let key_size = match enc_uri {
-        algorithm::AES128_CBC | algorithm::AES128_GCM => 16,
-        algorithm::AES192_CBC | algorithm::AES192_GCM => 24,
-        algorithm::AES256_CBC | algorithm::AES256_GCM => 32,
-        algorithm::TRIPLEDES_CBC => 24,
-        _ => {
-            return Err(Error::UnsupportedAlgorithm(format!(
-                "cannot determine key size for: {enc_uri}"
-            )))
-        }
-    };
-
+    let key_size = cek_length_for_algorithm(enc_uri)?;
     kryptering::random_bytes(key_size).map_err(map_kryptering_err)
 }
 

@@ -4308,7 +4308,7 @@ fn try_unwrap_encrypted_key(
     // Resolve the KEK from EncryptedKey's own KeyInfo
     let ek_key_info = find_child_element(doc, enc_key_node, ns::DSIG, ns::node::KEY_INFO);
 
-    let session_key_bytes = match enc_uri {
+    let session_key_bytes: zeroize::Zeroizing<Vec<u8>> = match enc_uri {
         algorithm::KW_AES128 | algorithm::KW_AES192 | algorithm::KW_AES256 => {
             let kw = bergshamra_crypto::keywrap::from_uri(enc_uri)?;
             let expected_kek_size = match enc_uri {
@@ -4323,7 +4323,7 @@ fn try_unwrap_encrypted_key(
                 .symmetric_key_bytes()
                 .ok_or_else(|| Error::Key("KEK has no symmetric key bytes".into()))?;
             // Validate size if possible
-            if expected_kek_size > 0 && kek_bytes.len() != expected_kek_size {
+            let unwrapped = if expected_kek_size > 0 && kek_bytes.len() != expected_kek_size {
                 // Try to find one with the right size
                 if let Some(sized_key) = manager.find_aes_by_size(expected_kek_size) {
                     let sized_bytes = sized_key
@@ -4335,7 +4335,8 @@ fn try_unwrap_encrypted_key(
                 }
             } else {
                 kw.unwrap(kek_bytes, &cipher_bytes)?
-            }
+            };
+            zeroize::Zeroizing::new(unwrapped)
         }
         algorithm::KW_TRIPLEDES => {
             let kw = bergshamra_crypto::keywrap::from_uri(enc_uri)?;
@@ -4343,7 +4344,7 @@ fn try_unwrap_encrypted_key(
             let kek_bytes = kek
                 .symmetric_key_bytes()
                 .ok_or_else(|| Error::Key("no symmetric key for 3DES key unwrap".into()))?;
-            kw.unwrap(kek_bytes, &cipher_bytes)?
+            zeroize::Zeroizing::new(kw.unwrap(kek_bytes, &cipher_bytes)?)
         }
         algorithm::RSA_PKCS1 | algorithm::RSA_OAEP | algorithm::RSA_OAEP_ENC11 => {
             let oaep_params = read_oaep_params(doc, enc_method);
@@ -4361,7 +4362,10 @@ fn try_unwrap_encrypted_key(
                     "RSA private key required for key transport".into(),
                 ));
             }
-            transport.decrypt(&private_key, &cipher_bytes)?
+            zeroize::Zeroizing::new(transport.decrypt(&private_key, &cipher_bytes)?)
+        }
+        algorithm::ML_KEM_512 | algorithm::ML_KEM_768 | algorithm::ML_KEM_1024 => {
+            decapsulate_ml_kem_for_hmac(doc, ek_key_info, manager, enc_uri, &cipher_bytes)?
         }
         _ => {
             return Err(Error::UnsupportedAlgorithm(format!(
@@ -4378,6 +4382,99 @@ fn try_unwrap_encrypted_key(
         )?,
         bergshamra_keys::key::KeyUsage::Any,
     ))
+}
+
+/// Decapsulate an ML-KEM `<EncryptedKey>` inside `<ds:KeyInfo>` to recover the
+/// 32-byte ephemeral HMAC signing key.
+///
+/// Resolves the recipient ML-KEM private key strictly by `<ds:KeyName>` when
+/// present (checking both exact parameter-set match and private key material),
+/// or falls back to [`bergshamra_keys::KeysManager::find_ml_kem_private`].
+///
+/// Per FIPS 203 §7.3, a tampered well-sized ciphertext yields a pseudorandom
+/// shared secret via implicit rejection, which then fails HMAC verification.
+#[cfg(feature = "post-quantum")]
+fn decapsulate_ml_kem_for_hmac(
+    doc: &Document<'_>,
+    ek_key_info: Option<NodeId>,
+    manager: &bergshamra_keys::KeysManager,
+    enc_uri: &str,
+    cipher_bytes: &[u8],
+) -> Result<zeroize::Zeroizing<Vec<u8>>, Error> {
+    let variant = bergshamra_crypto::kem::variant_from_uri(enc_uri)?;
+    let expected_alg =
+        kryptering::KeyAlgorithm::PostQuantum(kryptering::PqAlgorithm::MlKem(variant));
+
+    let named_key = if let Some(ki) = ek_key_info {
+        let mut found = None;
+        for child in doc.children(ki) {
+            let Some(elem) = doc.element(child) else {
+                continue;
+            };
+            let child_ns = elem.name.namespace_uri.as_deref().unwrap_or("");
+            let local = &*elem.name.local_name;
+            if child_ns == ns::DSIG && local == ns::node::KEY_NAME {
+                let name = element_text(doc, child).unwrap_or("").trim();
+                if !name.is_empty() {
+                    let key = manager.find_by_name(name).ok_or_else(|| {
+                        Error::KeyNotFound(format!("ML-KEM private key '{name}' not found"))
+                    })?;
+                    if key.data.algorithm() != expected_alg {
+                        return Err(Error::Key(format!(
+                            "key '{name}' has algorithm {}, expected {}",
+                            key.algorithm_name(),
+                            variant.name()
+                        )));
+                    }
+                    if !key.has_private_key() {
+                        return Err(Error::Key(format!(
+                            "key '{name}' has no {} private key material",
+                            variant.name()
+                        )));
+                    }
+                    found = Some(key);
+                    break;
+                }
+            }
+        }
+        found
+    } else {
+        None
+    };
+
+    let kem_key = match named_key {
+        Some(key) => key,
+        None => manager.find_ml_kem_private(variant).ok_or_else(|| {
+            Error::Key(format!(
+                "no {} private key for EncryptedKey decryption",
+                variant.name()
+            ))
+        })?,
+    };
+
+    let private_key = kem_key
+        .software_key()?
+        .ok_or_else(|| Error::Key("ML-KEM key has no software representation".into()))?;
+    if !private_key.has_private_key() {
+        return Err(Error::Key(format!(
+            "{} private key required for key decapsulation",
+            variant.name()
+        )));
+    }
+    bergshamra_crypto::kem::decapsulate(enc_uri, &private_key, cipher_bytes)
+}
+
+#[cfg(not(feature = "post-quantum"))]
+fn decapsulate_ml_kem_for_hmac(
+    _doc: &Document<'_>,
+    _ek_key_info: Option<NodeId>,
+    _manager: &bergshamra_keys::KeysManager,
+    enc_uri: &str,
+    _cipher_bytes: &[u8],
+) -> Result<zeroize::Zeroizing<Vec<u8>>, Error> {
+    Err(Error::UnsupportedAlgorithm(format!(
+        "ML-KEM requires the post-quantum feature: {enc_uri}"
+    )))
 }
 
 /// Resolve the Key Encryption Key from an EncryptedKey's KeyInfo.

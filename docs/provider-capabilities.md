@@ -20,6 +20,7 @@ error.
 | PKCS#12 SHA-1/3DES | `legacy-algorithms` | expected-unsupported |
 | DSA | `legacy-algorithms` | expected-unsupported |
 | ML-DSA / SLH-DSA | enabled by the existing PQ defaults | expected-unsupported |
+| ML-KEM (512/768/1024) | enabled with `post-quantum` (XML-Enc & XML-DSig HMAC `<EncryptedKey>`) | expected-unsupported |
 
 No test is silently skipped because an algorithm is unavailable. The
 parameterized `supports(Operation)` query is authoritative at runtime.

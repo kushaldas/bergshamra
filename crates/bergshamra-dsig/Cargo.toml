@@ -30,6 +30,7 @@ base64.workspace = true
 uppsala.workspace = true
 x509-cert.workspace = true
 der.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 bergshamra-c14n.workspace = true

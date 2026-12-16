@@ -68,6 +68,7 @@ rsa = "0.10"
 ecdsa = "0.17.1"
 dsa = { version = "0.7", features = ["hazmat"] }
 ml-dsa = { version = "0.1.2", features = ["pkcs8", "rand_core"] }
+ml-kem = { version = "0.3.8", features = ["pkcs8", "zeroize"] }
 slh-dsa = "0.2"
 getrandom = { version = "0.4", features = ["sys_rng"] }
 const-oid-pq = { package = "const-oid", version = "0.10.3", features = ["db"] }

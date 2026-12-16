@@ -13,7 +13,7 @@ released on December 15, 2026, and requires Rust 1.89.
 - **XML Encryption** — encrypt and decrypt (element, content, key wrapping, key transport, multi-recipient)
 - **XML Canonicalization** — all 6 W3C C14N variants (inclusive/exclusive, with/without comments, 1.0/1.1) with document-subset filtering via XPath
 - **X.509 certificate chain** — validation with expiry, trust anchors, CRL revocation, chain building
-- **Post-quantum signatures** — ML-DSA (FIPS 204) and SLH-DSA (FIPS 205) with context strings
+- **Post-quantum cryptography** — ML-DSA (FIPS 204) and SLH-DSA (FIPS 205) signatures with context strings, plus ML-KEM (FIPS 203) key encapsulation (`ML-KEM-512/768/1024`) for XML-Enc and XML-DSig HMAC
 - **EdDSA** — Ed25519 signatures (RFC 8032)
 - **Key agreement** — ECDH-ES (P-256/P-384/P-521), X25519, DH-ES (X9.42 finite-field)
 - **Key derivation** — ConcatKDF, HKDF (SHA-256/384/512), PBKDF2
@@ -36,10 +36,10 @@ released on December 15, 2026, and requires Rust 1.89.
 | Signature (RSA) | RSA PKCS#1 v1.5 (SHA-1/224/256/384/512, MD5†, RIPEMD-160†), RSA-PSS (SHA-1/224/256/384/512, SHA3-224/256/384/512) |
 | Signature (EC) | ECDSA (P-256/P-384/P-521 × SHA-1/224/256/384/512, SHA3-224/256/384/512, RIPEMD-160†) |
 | Signature (other) | DSA (SHA-1, SHA-256), Ed25519, HMAC (SHA-1/224/256/384/512, MD5†, RIPEMD-160†) |
-| Post-quantum | ML-DSA-44/65/87 (FIPS 204) and SLH-DSA SHA2-128f/128s/192f/192s/256f/256s (FIPS 205), each under the xmlsec and the W3C `2026/08/xmldsig-more` identifiers |
+| Post-quantum | ML-DSA-44/65/87 (FIPS 204) and SLH-DSA SHA2-128f/128s/192f/192s/256f/256s (FIPS 205) signatures (xmlsec & W3C `2026/08/xmldsig-more` URIs); ML-KEM-512/768/1024 (FIPS 203) key encapsulation (W3C `2026/08/xmldsig-more` URIs) |
 | Block cipher | AES-128/192/256-CBC, AES-128/192/256-GCM, 3DES-CBC |
 | Key wrap | AES-KW-128/192/256 (RFC 3394), 3DES-KW (RFC 3217) |
-| Key transport | RSA PKCS#1 v1.5, RSA-OAEP (SHA-1/224/256/384/512 digest, MGF1-SHA-1/224/256/384/512) |
+| Key transport | RSA PKCS#1 v1.5, RSA-OAEP (SHA-1/224/256/384/512 digest, MGF1-SHA-1/224/256/384/512), ML-KEM-512/768/1024 (FIPS 203) |
 | Key agreement | ECDH-ES (P-256/P-384/P-521), X25519, DH-ES (X9.42) |
 | Key derivation | ConcatKDF, HKDF (SHA-256/384/512), PBKDF2 |
 | C14N | Inclusive 1.0/1.1, Exclusive 1.0, each ± comments |
@@ -343,6 +343,16 @@ before invoking PBKDF2. `EncContext::new()` uses
 `EncContext::max_pbkdf2_iterations` or use
 `EncContext::with_max_pbkdf2_iterations()` when a deployment needs a lower or
 higher CPU budget. A value of `0` rejects XML Encryption PBKDF2 usage.
+
+### ML-KEM implicit rejection and authenticated encryption
+
+ML-KEM (FIPS 203 §7.3) uses implicit rejection: decapsulating a well-sized
+tampered ciphertext yields a pseudorandom secret rather than an error. Pair
+ML-KEM `<xenc:EncryptedKey>` transport with an authenticated content cipher
+(AES-128/192/256-GCM) rather than unauthenticated AES-CBC, and note that
+multi-recipient direct ML-KEM templates fail closed. See
+[docs/adr/0017-ml-kem-key-transport.md](docs/adr/0017-ml-kem-key-transport.md)
+for the full design and security analysis.
 
 ### Recommended configuration for SAML
 

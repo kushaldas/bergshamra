@@ -439,6 +439,7 @@ fn sign_owned_with_target(
     )?;
 
     // Sign
+    let mut ml_kem_cipher_replacement: Option<(std::ops::Range<usize>, String)> = None;
     let signature = if let Some(ref hsm_signer) = ctx.hsm_signer {
         // HSM signer path — key material stays on the HSM.
         // The HSM signer already knows its algorithm, so we skip PQ context
@@ -464,12 +465,6 @@ fn sign_owned_with_target(
             .sign(&c14n_signed_info)
             .map_err(crate::map_kryptering_err)?
     } else {
-        // Software key path (existing behaviour)
-        let key_ref = ctx.keys_manager.first_key()?;
-        let signing_key = key_ref
-            .to_signing_key()?
-            .ok_or_else(|| Error::Key("no signing key".into()))?;
-
         // Re-find sig_method in the updated doc for PQ context / HMAC length extraction
         let updated_sig_method = find_child_element(
             &updated_doc,
@@ -478,6 +473,40 @@ fn sign_owned_with_target(
             ns::node::SIGNATURE_METHOD,
         )
         .ok_or_else(|| Error::MissingElement("SignatureMethod".into()))?;
+
+        // Check for an HMAC signature whose KeyInfo carries an empty ML-KEM
+        // EncryptedKey: encapsulate a fresh shared secret to the recipient's
+        // ML-KEM public key and use it directly as the HMAC key.
+        let ml_kem_ek = if bergshamra_crypto::sign::is_hmac_algorithm(&sig_method_uri) {
+            find_ml_kem_encrypted_key_for_sig(&updated_doc, updated_sig)?
+        } else {
+            None
+        };
+
+        let signing_key = if let Some((ek_node_id, ek_uri, ek_cv_id)) = ml_kem_ek {
+            let (kem_ciphertext, shared_secret) =
+                encapsulate_ml_kem_for_hmac(ctx, &updated_doc, ek_node_id, ek_uri)?;
+            use base64::Engine as _;
+            let kem_b64 = base64::engine::general_purpose::STANDARD.encode(&kem_ciphertext);
+            let ek_cv_range = updated_doc
+                .node_range(ek_cv_id)
+                .ok_or_else(|| Error::XmlStructure("missing CipherValue byte range".into()))?;
+            ml_kem_cipher_replacement = Some((
+                ek_cv_range.clone(),
+                format_cipher_value_element_range(&result_xml, &ek_cv_range, &kem_b64),
+            ));
+            kryptering::SoftwareKey::from_symmetric_bytes(
+                kryptering::KeyAlgorithm::Hmac,
+                &shared_secret,
+            )
+            .map_err(crate::map_kryptering_err)?
+        } else {
+            // Software key path (existing behaviour)
+            let key_ref = ctx.keys_manager.first_key()?;
+            key_ref
+                .to_signing_key()?
+                .ok_or_else(|| Error::Key("no signing key".into()))?
+        };
 
         // Extract PQ context string for ML-DSA/SLH-DSA signing
         let pq_context: Option<Vec<u8>> =
@@ -568,15 +597,36 @@ fn sign_owned_with_target(
     };
     drop(updated_doc);
 
-    if let Some(replacement) = signature_replacement {
+    let used_ml_kem_hmac = ml_kem_cipher_replacement.is_some();
+    if let Some((ek_range, ek_replacement)) = ml_kem_cipher_replacement {
+        if let Some(sig_rep) = signature_replacement {
+            let mut w = XmlWriter::new();
+            w.start_element(&sig_rep.tag, &[]);
+            w.text(&sig_b64);
+            w.end_element(&sig_rep.tag);
+            let sig_xml = w.into_string();
+            let mut edits = vec![(sig_rep.range, sig_xml), (ek_range, ek_replacement)];
+            edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+            for (range, replacement) in edits {
+                result_xml.replace_range(range, &replacement);
+            }
+        } else {
+            result_xml.replace_range(ek_range, &ek_replacement);
+            if needs_signature_fallback {
+                replace_first_empty_element_in_place(&mut result_xml, "SignatureValue", &sig_b64);
+            }
+        }
+    } else if let Some(replacement) = signature_replacement {
         replace_element_in_place(&mut result_xml, replacement, &sig_b64);
     } else if needs_signature_fallback {
         replace_first_empty_element_in_place(&mut result_xml, "SignatureValue", &sig_b64);
     }
 
     // Populate KeyInfo elements from the software key (skipped for HSM signers
-    // because the key material lives on the HSM and is not available here).
-    if ctx.hsm_signer.is_none() {
+    // because the key material lives on the HSM and is not available here, and
+    // skipped for ML-KEM-encapsulated HMAC signatures because the ephemeral
+    // shared secret was already populated into <EncryptedKey>).
+    if ctx.hsm_signer.is_none() && !used_ml_kem_hmac {
         let key = ctx.keys_manager.first_key()?;
 
         let scope: KeyInfoScope<'_> = if scope_key_info_to_target {
@@ -951,6 +1001,13 @@ pub fn sign_enveloped_xml(
         let mut key_info_ids: Vec<String> = Vec::new();
         let mut can_stream = true;
         if let Some(ki_xml) = options.key_info_xml {
+            // Direct ML-KEM <EncryptedKey> encapsulation generates the ephemeral
+            // HMAC signing key during template signing; route those templates
+            // through the DOM signer so encapsulation and <CipherValue>
+            // population share one code path.
+            if ki_xml.contains("ml-kem-") {
+                can_stream = false;
+            }
             let mut ki_wrapped = String::with_capacity(ki_xml.len() + 72);
             ki_wrapped.push_str("<_bwrap xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">");
             ki_wrapped.push_str(ki_xml);
@@ -2706,6 +2763,166 @@ fn encrypt_session_key_in_template(
     }
 
     Ok(result)
+}
+
+/// Inspect `<Signature><ds:KeyInfo>` for a direct ML-KEM `<EncryptedKey>` used
+/// to encapsulate an ephemeral HMAC signing key.
+///
+/// Fails closed if multiple `<EncryptedKey>` elements are present alongside an
+/// ML-KEM `<EncryptedKey>` (each encapsulation produces a fresh random secret).
+fn find_ml_kem_encrypted_key_for_sig<'a>(
+    doc: &'a Document<'a>,
+    sig_node: NodeId,
+) -> Result<Option<(NodeId, &'a str, NodeId)>, Error> {
+    let Some(ki_id) = find_child_element(doc, sig_node, ns::DSIG, ns::node::KEY_INFO) else {
+        return Ok(None);
+    };
+
+    let mut encrypted_keys = Vec::new();
+    let mut ml_kem_ek: Option<(NodeId, &'a str, NodeId)> = None;
+
+    for child_id in doc.children(ki_id) {
+        let Some(elem) = doc.element(child_id) else {
+            continue;
+        };
+        let child_ns = elem.name.namespace_uri.as_deref().unwrap_or("");
+        let child_local = &*elem.name.local_name;
+        if child_local != ns::node::ENCRYPTED_KEY || (child_ns != ns::ENC && !child_ns.is_empty()) {
+            continue;
+        }
+        encrypted_keys.push(child_id);
+
+        let Some(enc_method) =
+            find_child_element(doc, child_id, ns::ENC, ns::node::ENCRYPTION_METHOD)
+        else {
+            continue;
+        };
+        let Some(alg_uri) = doc
+            .element(enc_method)
+            .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
+        else {
+            continue;
+        };
+
+        if bergshamra_crypto::kem::is_ml_kem_uri(alg_uri) {
+            if ml_kem_ek.is_some() {
+                return Err(Error::Crypto(
+                    "multi-recipient signing with direct ML-KEM EncryptedKey is not supported"
+                        .into(),
+                ));
+            }
+            let cv_id = find_descendant_element_by_local(doc, child_id, ns::node::CIPHER_VALUE)
+                .ok_or_else(|| Error::MissingElement("CipherValue on EncryptedKey".into()))?;
+            if !doc.text_content_deep(cv_id).trim().is_empty() {
+                return Err(Error::Crypto(
+                    "ML-KEM EncryptedKey template must have an empty CipherValue".into(),
+                ));
+            }
+            ml_kem_ek = Some((child_id, alg_uri, cv_id));
+        }
+    }
+
+    if ml_kem_ek.is_some() && encrypted_keys.len() > 1 {
+        return Err(Error::Crypto(
+            "multi-recipient signing with direct ML-KEM EncryptedKey is not supported".into(),
+        ));
+    }
+
+    Ok(ml_kem_ek)
+}
+
+/// Resolve the recipient ML-KEM public key from an `<EncryptedKey>` inside
+/// `<ds:KeyInfo>` and encapsulate a fresh 32-byte shared secret to use as the
+/// ephemeral HMAC signing key.
+///
+/// Lookup order matches XML-Enc: strict `<ds:KeyName>` match, inline
+/// `<dsig11:DEREncodedKeyValue>`, or fallback `KeysManager::find_ml_kem`.
+#[cfg(feature = "post-quantum")]
+fn encapsulate_ml_kem_for_hmac(
+    ctx: &DsigContext,
+    doc: &Document<'_>,
+    enc_key_id: NodeId,
+    ek_uri: &str,
+) -> Result<(Vec<u8>, zeroize::Zeroizing<Vec<u8>>), Error> {
+    let variant = bergshamra_crypto::kem::variant_from_uri(ek_uri)?;
+    let expected_alg =
+        kryptering::KeyAlgorithm::PostQuantum(kryptering::PqAlgorithm::MlKem(variant));
+
+    let public_key = if let Some(ki_id) =
+        find_child_element(doc, enc_key_id, ns::DSIG, ns::node::KEY_INFO)
+    {
+        if let Some(key_name_id) = find_child_element(doc, ki_id, ns::DSIG, ns::node::KEY_NAME) {
+            let name = doc.text_content_deep(key_name_id);
+            let name = name.trim();
+            if !name.is_empty() {
+                let key = ctx
+                    .keys_manager
+                    .find_by_name(name)
+                    .ok_or_else(|| Error::KeyNotFound(format!("ML-KEM key '{name}' not found")))?;
+                if key.data.algorithm() != expected_alg {
+                    return Err(Error::Key(format!(
+                        "key '{name}' has algorithm {}, expected {}",
+                        key.algorithm_name(),
+                        variant.name()
+                    )));
+                }
+                key.software_key()?
+                    .ok_or_else(|| Error::Key("ML-KEM key has no software representation".into()))?
+            } else {
+                let key = ctx.keys_manager.find_ml_kem(variant).ok_or_else(|| {
+                    Error::Key(format!("no {} key for EncryptedKey", variant.name()))
+                })?;
+                key.software_key()?
+                    .ok_or_else(|| Error::Key("ML-KEM key has no software representation".into()))?
+            }
+        } else if find_child_element(doc, ki_id, ns::DSIG11, ns::node::DER_ENCODED_KEY_VALUE)
+            .is_some()
+        {
+            let key = bergshamra_keys::keyinfo::extract_key_value(ki_id, doc).ok_or_else(|| {
+                Error::Key(format!(
+                    "failed to parse inline DEREncodedKeyValue for {}",
+                    variant.name()
+                ))
+            })?;
+            if key.data.algorithm() != expected_alg {
+                return Err(Error::Key(format!(
+                    "inline DEREncodedKeyValue has algorithm {}, expected {}",
+                    key.algorithm_name(),
+                    variant.name()
+                )));
+            }
+            key.software_key()?
+                .ok_or_else(|| Error::Key("ML-KEM key has no software representation".into()))?
+        } else {
+            let key = ctx
+                .keys_manager
+                .find_ml_kem(variant)
+                .ok_or_else(|| Error::Key(format!("no {} key for EncryptedKey", variant.name())))?;
+            key.software_key()?
+                .ok_or_else(|| Error::Key("ML-KEM key has no software representation".into()))?
+        }
+    } else {
+        let key = ctx
+            .keys_manager
+            .find_ml_kem(variant)
+            .ok_or_else(|| Error::Key(format!("no {} key for EncryptedKey", variant.name())))?;
+        key.software_key()?
+            .ok_or_else(|| Error::Key("ML-KEM key has no software representation".into()))?
+    };
+
+    bergshamra_crypto::kem::encapsulate(ek_uri, &public_key)
+}
+
+#[cfg(not(feature = "post-quantum"))]
+fn encapsulate_ml_kem_for_hmac(
+    _ctx: &DsigContext,
+    _doc: &Document<'_>,
+    _enc_key_id: NodeId,
+    ek_uri: &str,
+) -> Result<(Vec<u8>, zeroize::Zeroizing<Vec<u8>>), Error> {
+    Err(Error::UnsupportedAlgorithm(format!(
+        "ML-KEM requires the post-quantum feature: {ek_uri}"
+    )))
 }
 
 /// Format a CipherValue element replacement preserving its tag structure.
