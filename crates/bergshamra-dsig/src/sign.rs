@@ -683,6 +683,16 @@ pub struct EnvelopedSignatureOptions<'a> {
     /// Empty `<ds:X509Data/>`, `<ds:KeyValue/>`, `<dsig11:DEREncodedKeyValue/>`
     /// and `EncryptedKey` placeholders in it are filled from the signing key,
     /// identically on the streaming path and the DOM fallback.
+    ///
+    /// Because the enveloped builders always emit
+    /// `<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">`, any
+    /// prefix used in `key_info_xml` must be `ds`, declared on the document
+    /// element (`root_ns_decls`), or declared locally inside `key_info_xml`.
+    /// Callers extracting `<KeyInfo>` from an existing template whose
+    /// `<Signature>` carries a non-`ds` prefix or signature-local `xmlns`
+    /// declarations (for example `<sig:Signature xmlns:sig="...">`) should
+    /// preserve those bindings on `key_info_xml` or fall back to DOM signing
+    /// ([`sign`] / [`sign_owned`] / [`sign_document`]).
     pub key_info_xml: Option<&'a str>,
 }
 
@@ -728,7 +738,10 @@ impl<'a> EnvelopedSignatureOptions<'a> {
 /// and `xml:*` attribute context as inside the full document.
 ///
 /// Callers providing custom KeyInfo must also check its IDs against payload IDs
-/// other than the supplied reference ID and the root XML attributes.
+/// other than the supplied reference ID and the root XML attributes, and ensure
+/// `key_info_xml` does not depend on namespace declarations that existed only
+/// on a caller's original `<Signature>` element (since this builder always
+/// generates `<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">`).
 pub fn build_enveloped_signature_from_digest(
     ctx: &DsigContext,
     digest_bytes: &[u8],
@@ -1239,17 +1252,46 @@ pub fn sign_enveloped_document_with_node(
         enveloped = algorithm::ENVELOPED_SIGNATURE,
     );
 
-    let sig_doc = uppsala::parse(&signature)
-        .map_err(|e| Error::XmlParse(format!("generated signature template: {e}")))?;
-    let sig_root = sig_doc
-        .document_element()
-        .ok_or_else(|| Error::MissingElement("Signature".into()))?;
-    let imported_sig = doc
-        .import_subtree(&sig_doc, sig_root)
-        .ok_or_else(|| Error::XmlStructure("cannot import generated Signature template".into()))?;
     let root = doc
         .document_element()
         .ok_or_else(|| Error::MissingElement("document element".into()))?;
+    let root_ns_decls: Vec<(String, String)> = doc
+        .element(root)
+        .map(|el| {
+            el.namespace_declarations
+                .iter()
+                .map(|(pfx, uri)| (pfx.to_string(), uri.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (sig_doc, sig_root) = if root_ns_decls.is_empty() {
+        let sig_doc = uppsala::parse(&signature)
+            .map_err(|e| Error::XmlParse(format!("generated signature template: {e}")))?;
+        let sig_root = sig_doc
+            .document_element()
+            .ok_or_else(|| Error::MissingElement("Signature".into()))?;
+        (sig_doc, sig_root)
+    } else {
+        let prepared = crate::wrapper::prepare_wrapped_signature(&signature, &root_ns_decls)
+            .map_err(|e| match e {
+                crate::wrapper::WrapperError::InvalidRootNs(msg) => Error::XmlStructure(msg),
+                other => other.into_error(),
+            })?;
+        let sig_doc = crate::wrapper::parse_prepared_wrapper(&prepared.wrapped_xml, &[], &[])
+            .map_err(|e| {
+                Error::XmlParse(format!("generated signature template: {}", e.into_error()))
+            })?;
+        let wrap_root = sig_doc
+            .document_element()
+            .ok_or_else(|| Error::MissingElement("wrapper root".into()))?;
+        let sig_root = find_child_element(&sig_doc, wrap_root, ns::DSIG, ns::node::SIGNATURE)
+            .ok_or_else(|| Error::MissingElement("Signature".into()))?;
+        (sig_doc, sig_root)
+    };
+    let imported_sig = doc
+        .import_subtree(&sig_doc, sig_root)
+        .ok_or_else(|| Error::XmlStructure("cannot import generated Signature template".into()))?;
     if let Some(first_child) = doc.first_child(root) {
         doc.insert_before(root, imported_sig, first_child);
     } else {
@@ -4382,5 +4424,143 @@ mod tests {
                 "both paths must emit the same KeyInfo"
             );
         }
+    }
+
+    /// Regression (gamlastan PR #101 review comment #1): streaming enveloped
+    /// signing must enforce `uppsala::parser::DEFAULT_MAX_DEPTH` (128) so it
+    /// never signs deeply nested documents that DOM parsers reject.
+    #[test]
+    fn sign_enveloped_xml_enforces_max_element_depth() {
+        let ctx = hmac_signing_context();
+        let max_depth = uppsala::parser::DEFAULT_MAX_DEPTH as usize;
+        let build_doc = |total_depth: usize| {
+            let inner = total_depth - 1;
+            let mut xml = String::from(r#"<Root Id="r1">"#);
+            for _ in 0..inner {
+                xml.push_str("<a>");
+            }
+            xml.push_str("ok");
+            for _ in 0..inner {
+                xml.push_str("</a>");
+            }
+            xml.push_str("</Root>");
+            xml
+        };
+
+        let options = EnvelopedSignatureOptions::new(
+            Some("r1"),
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            None,
+        );
+
+        let at_cap = build_doc(max_depth);
+        let signed = sign_enveloped_xml(&ctx, &at_cap, options.clone())
+            .expect("depth == DEFAULT_MAX_DEPTH must be accepted");
+        assert!(crate::verify::verify(&ctx, &signed).unwrap().is_valid());
+
+        let over_cap = build_doc(max_depth + 1);
+        let err = sign_enveloped_xml(&ctx, &over_cap, options)
+            .expect_err("depth > DEFAULT_MAX_DEPTH must be rejected on streaming sign");
+        assert!(
+            matches!(err, Error::XmlParse(ref m) if m.contains("maximum depth")),
+            "expected maximum-depth XmlParse error, got: {err:?}"
+        );
+    }
+
+    /// Regression (gamlastan PR #101 review comment #2):
+    /// 1. Templates with signature-local namespace bindings (such as
+    ///    `<sig:Signature xmlns:sig="..."><sig:KeyInfo>`) sign and verify
+    ///    cleanly on the DOM template signer when `sig` is not on the root.
+    /// 2. When `sig` is declared on the document root, `sign_enveloped_xml`,
+    ///    `build_enveloped_signature_from_digest`, and `sign_enveloped_document`
+    ///    all resolve `<sig:KeyInfo><sig:X509Data/></sig:KeyInfo>` consistently.
+    #[test]
+    fn sign_handles_custom_signature_prefix_and_root_key_info_namespace() {
+        let ctx = rsa_cert_signing_context();
+
+        // 1. Signature-local prefix (`sig` not declared on `<Root>`).
+        let template = concat!(
+            r#"<Root Id="r1">"#,
+            r#"<sig:Signature xmlns:sig="http://www.w3.org/2000/09/xmldsig#">"#,
+            r#"<sig:SignedInfo>"#,
+            r#"<sig:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>"#,
+            r#"<sig:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>"#,
+            r##"<sig:Reference URI="#r1">"##,
+            r#"<sig:Transforms>"#,
+            r#"<sig:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>"#,
+            r#"<sig:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>"#,
+            r#"</sig:Transforms>"#,
+            r#"<sig:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>"#,
+            r#"<sig:DigestValue/>"#,
+            r#"</sig:Reference>"#,
+            r#"</sig:SignedInfo>"#,
+            r#"<sig:SignatureValue/>"#,
+            r#"<sig:KeyInfo><sig:X509Data/></sig:KeyInfo>"#,
+            r#"</sig:Signature>"#,
+            r#"<Data>hello</Data>"#,
+            r#"</Root>"#,
+        );
+        let signed_dom = sign(&ctx, template).expect("DOM sign with sig:Signature must succeed");
+        assert!(signed_dom.contains("<sig:Signature"));
+        assert!(signed_dom.contains("<sig:X509Certificate>"));
+        assert!(crate::verify::verify(&ctx, &signed_dom).unwrap().is_valid());
+
+        // 2. Root-declared `sig` prefix inherited by custom `key_info_xml`.
+        let root_xml = r#"<Root xmlns:sig="http://www.w3.org/2000/09/xmldsig#" Id="r1"><Data>hello</Data></Root>"#;
+        let options = EnvelopedSignatureOptions::new(
+            Some("r1"),
+            algorithm::RSA_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            Some("<sig:KeyInfo><sig:X509Data/></sig:KeyInfo>"),
+        );
+
+        let signed_xml = sign_enveloped_xml(&ctx, root_xml, options.clone())
+            .expect("sign_enveloped_xml with root-bound KeyInfo prefix");
+        assert!(signed_xml.contains("<sig:X509Certificate>"));
+        assert!(crate::verify::verify(&ctx, &signed_xml).unwrap().is_valid());
+
+        let mut doc = uppsala::parse(root_xml).expect("parse root_xml");
+        sign_enveloped_document(&ctx, &mut doc, options.clone())
+            .expect("sign_enveloped_document with root-bound KeyInfo prefix");
+        let signed_doc_xml = doc.to_xml();
+        assert!(signed_doc_xml.contains("<sig:X509Certificate>"));
+        assert!(crate::verify::verify(&ctx, &signed_doc_xml)
+            .unwrap()
+            .is_valid());
+
+        let parsed = uppsala::parse(root_xml).expect("parse root_xml");
+        let root = parsed.document_element().unwrap();
+        let subset = NodeSet::tree_without_comments(root, &parsed);
+        let c14n = bergshamra_c14n::canonicalize_doc(
+            &parsed,
+            C14nMode::Exclusive,
+            Some(&subset),
+            &[] as &[&str],
+        )
+        .expect("c14n");
+        let digest = bergshamra_crypto::digest::digest(algorithm::SHA256, &c14n).expect("digest");
+        let sig_frag = build_enveloped_signature_from_digest(
+            &ctx,
+            &digest,
+            &[(
+                "sig".to_owned(),
+                "http://www.w3.org/2000/09/xmldsig#".to_owned(),
+            )],
+            &[],
+            options,
+        )
+        .expect("build_enveloped_signature_from_digest with root-bound KeyInfo prefix");
+        assert!(sig_frag.contains("<sig:X509Certificate>"));
+        let insert_at = root_xml.find('>').unwrap() + 1;
+        let spliced = format!(
+            "{}{}{}",
+            &root_xml[..insert_at],
+            sig_frag,
+            &root_xml[insert_at..]
+        );
+        assert!(crate::verify::verify(&ctx, &spliced).unwrap().is_valid());
     }
 }

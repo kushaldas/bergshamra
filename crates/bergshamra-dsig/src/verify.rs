@@ -7024,4 +7024,84 @@ mod tests {
             );
         }
     }
+
+    /// Regression (gamlastan PR #101 review comment #1): streaming verification
+    /// must enforce `uppsala::parser::DEFAULT_MAX_DEPTH` (128) so deeply nested
+    /// unauthenticated input cannot bypass DOM nesting limits or reach an
+    /// uncapped tag stack (including under wide-root namespace lists).
+    #[test]
+    fn verify_streaming_enforces_max_element_depth() {
+        let mut km = bergshamra_keys::KeysManager::new();
+        km.add_key(bergshamra_keys::Key::new(
+            bergshamra_keys::KeyData::from_symmetric_bytes(
+                kryptering::KeyAlgorithm::Hmac,
+                b"super-secret-depth-test-key-32b!",
+            )
+            .unwrap(),
+            bergshamra_keys::KeyUsage::Any,
+        ));
+        let ctx = DsigContext::new_permissive(km);
+
+        let max_depth = uppsala::parser::DEFAULT_MAX_DEPTH as usize;
+        let build_payload = |root_attrs: &str, total_depth: usize| {
+            let inner = total_depth - 1;
+            let mut xml = format!(r#"<Root{root_attrs} Id="r1">"#);
+            for _ in 0..inner {
+                xml.push_str("<a>");
+            }
+            xml.push_str("ok");
+            for _ in 0..inner {
+                xml.push_str("</a>");
+            }
+            xml.push_str("</Root>");
+            xml
+        };
+
+        let opts = crate::sign::EnvelopedSignatureOptions::new(
+            Some("r1"),
+            algorithm::HMAC_SHA256,
+            algorithm::SHA256,
+            algorithm::EXC_C14N,
+            None,
+        );
+
+        // Exact cap (128 elements total) signs and verifies cleanly.
+        let at_cap = build_payload("", max_depth);
+        let at_cap_signed = crate::sign::sign_enveloped_xml(&ctx, &at_cap, opts)
+            .expect("depth == DEFAULT_MAX_DEPTH must sign cleanly");
+        assert!(
+            verify(&ctx, &at_cap_signed).unwrap().is_valid(),
+            "depth == DEFAULT_MAX_DEPTH must verify cleanly"
+        );
+
+        // Extract the real signature block and splice it into a 129-deep root.
+        let sig_start = at_cap_signed.find("<ds:Signature").unwrap();
+        let sig_end = at_cap_signed.find("</ds:Signature>").unwrap() + "</ds:Signature>".len();
+        let real_sig = &at_cap_signed[sig_start..sig_end];
+
+        for (label, extra_attrs) in [
+            ("standard root", String::new()),
+            (
+                "wide root (> MAX_WRAPPER_PARSE_NS)",
+                (0..crate::wrapper::MAX_WRAPPER_PARSE_NS + 16)
+                    .map(|i| format!(r#" xmlns:p{i}="urn:p:{i}""#))
+                    .collect::<String>(),
+            ),
+        ] {
+            let over_cap_unsigned = build_payload(&extra_attrs, max_depth + 1);
+            let insert_at = over_cap_unsigned.find('>').unwrap() + 1;
+            let over_cap_signed = format!(
+                "{}{}{}",
+                &over_cap_unsigned[..insert_at],
+                real_sig,
+                &over_cap_unsigned[insert_at..]
+            );
+            let err = verify(&ctx, &over_cap_signed)
+                .expect_err("depth > DEFAULT_MAX_DEPTH must be rejected on verify");
+            assert!(
+                matches!(err, Error::XmlParse(ref m) if m.contains("maximum depth")),
+                "{label}: expected maximum-depth XmlParse error, got: {err:?}"
+            );
+        }
+    }
 }

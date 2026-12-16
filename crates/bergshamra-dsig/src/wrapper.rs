@@ -24,6 +24,9 @@ use uppsala::{Attribute, Document, QName};
 /// prefixes.
 pub(crate) const MAX_WRAPPER_PARSE_NS: usize = 256;
 
+/// Nesting depth cap for the pre-parse prefix scan, matching `uppsala::parse`.
+const MAX_WRAPPER_SCAN_DEPTH: usize = uppsala::parser::DEFAULT_MAX_DEPTH as usize;
+
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
 
@@ -117,6 +120,11 @@ fn collect_inherited_qname_prefixes<'a>(
         }
 
         // Start tag: `<QName (S AttrName S? = S? AttrVal)* S? /?>`
+        // `<_bwrap>` occupies depth 1, so stop scanning if nesting exceeds
+        // `uppsala::parse`'s depth limit; `uppsala::parse` will reject it.
+        if 1 + scope_stack.len() >= MAX_WRAPPER_SCAN_DEPTH {
+            break;
+        }
         pos += 1;
         let name_start = pos;
         while pos < bytes.len()
@@ -595,6 +603,29 @@ mod tests {
         assert_eq!(
             doc.element(root).unwrap().namespace_declarations.len(),
             count + 1
+        );
+    }
+
+    #[test]
+    fn prepare_and_parse_wrapper_rejects_excessive_nesting() {
+        let depth = MAX_WRAPPER_SCAN_DEPTH + 100;
+        let mut inner = String::with_capacity(depth * 7);
+        for _ in 0..depth {
+            inner.push_str("<a>");
+        }
+        for _ in 0..depth {
+            inner.push_str("</a>");
+        }
+        let sig_xml = format!(
+            r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">{inner}</ds:Signature>"#
+        );
+        let prepared = prepare_wrapped_signature(&sig_xml, &[])
+            .expect("prefix scan must terminate cleanly when depth cap is exceeded");
+        let err = parse_prepared_wrapper(&prepared.wrapped_xml, &prepared.extra_ns_decls, &[])
+            .expect_err("deeply nested wrapped signature must fail uppsala depth check");
+        assert!(
+            err.into_error().to_string().contains("maximum depth"),
+            "expected maximum depth error"
         );
     }
 }
