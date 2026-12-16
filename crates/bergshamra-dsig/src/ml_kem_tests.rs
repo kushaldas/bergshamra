@@ -254,3 +254,504 @@ fn ml_kem_key_rejected_as_direct_signature_method_key() {
         );
     }
 }
+
+/// Regression test: a present ML-KEM `<EncryptedKey>` whose unwrap fails
+/// (unknown KeyName, wrong variant, truncated ciphertext, or multi-recipient)
+/// MUST propagate the error fail-closed in BOTH verification paths (`verify`
+/// fast path and `verify_document` / `verify_all` general path) rather than
+/// falling back to an HMAC key loaded first in `KeysManager`.
+#[test]
+fn ml_kem_hmac_verify_fails_closed_without_falling_back_to_manager_hmac_key() {
+    let hmac_key = loader::load_hmac_key(b"fallback-hmac-secret-32-bytes!!!")
+        .expect("HMAC key")
+        .with_name("hmac-fallback");
+    let ml_kem_512 = loader::generate_ml_kem_key(MlKemVariant::MlKem512)
+        .expect("ML-KEM-512")
+        .with_name("wrong-variant");
+    let ml_kem_768 = loader::generate_ml_kem_key(MlKemVariant::MlKem768)
+        .expect("ML-KEM-768")
+        .with_name("recipient-768");
+
+    // First produce a genuinely valid HMAC-SHA256 signature under `hmac_key`
+    // (no <KeyInfo> yet) so that if verification wrongly fell back to
+    // `manager.first_key()`, it WOULD return `VerifyResult::Valid`!
+    let base_tmpl = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?>
+<Signature xmlns="http://www.w3.org/2000/09/xmldsig#">
+  <SignedInfo>
+    <CanonicalizationMethod Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"/>
+    <SignatureMethod Algorithm="{hmac_uri}"/>
+    <Reference URI="#object">
+      <DigestMethod Algorithm="{sha256_uri}"/>
+      <DigestValue/>
+    </Reference>
+  </SignedInfo>
+  <SignatureValue/>
+  <Object Id="object">forged fallback check</Object>
+</Signature>"##,
+        hmac_uri = algorithm::HMAC_SHA256,
+        sha256_uri = algorithm::SHA256,
+    );
+    let mut sign_mgr = KeysManager::new();
+    sign_mgr.add_key(hmac_key.clone());
+    let hmac_signed =
+        sign::sign(&DsigContext::new_permissive(sign_mgr), &base_tmpl).expect("sign with HMAC");
+
+    let dummy_full_ct_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 1088]);
+    let truncated_ct_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 16]);
+
+    let cases = [
+        (
+            "unknown KeyName",
+            format!(
+                r#"<KeyInfo>
+    <enc:EncryptedKey Id="EK" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+      <enc:EncryptionMethod Algorithm="{kem_uri}"/>
+      <KeyInfo><KeyName>does-not-exist</KeyName></KeyInfo>
+      <enc:CipherData><enc:CipherValue>{dummy_full_ct_b64}</enc:CipherValue></enc:CipherData>
+    </enc:EncryptedKey>
+  </KeyInfo>"#,
+                kem_uri = algorithm::ML_KEM_768,
+            ),
+        ),
+        (
+            "wrong variant KeyName",
+            format!(
+                r#"<KeyInfo>
+    <enc:EncryptedKey Id="EK" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+      <enc:EncryptionMethod Algorithm="{kem_uri}"/>
+      <KeyInfo><KeyName>wrong-variant</KeyName></KeyInfo>
+      <enc:CipherData><enc:CipherValue>{dummy_full_ct_b64}</enc:CipherValue></enc:CipherData>
+    </enc:EncryptedKey>
+  </KeyInfo>"#,
+                kem_uri = algorithm::ML_KEM_768,
+            ),
+        ),
+        (
+            "truncated ciphertext",
+            format!(
+                r#"<KeyInfo>
+    <enc:EncryptedKey Id="EK" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+      <enc:EncryptionMethod Algorithm="{kem_uri}"/>
+      <KeyInfo><KeyName>recipient-768</KeyName></KeyInfo>
+      <enc:CipherData><enc:CipherValue>{truncated_ct_b64}</enc:CipherValue></enc:CipherData>
+    </enc:EncryptedKey>
+  </KeyInfo>"#,
+                kem_uri = algorithm::ML_KEM_768,
+            ),
+        ),
+        (
+            "multi-recipient ML-KEM",
+            format!(
+                r#"<KeyInfo>
+    <enc:EncryptedKey Id="EK1" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+      <enc:EncryptionMethod Algorithm="{kem_uri}"/>
+      <KeyInfo><KeyName>recipient-768</KeyName></KeyInfo>
+      <enc:CipherData><enc:CipherValue>{dummy_full_ct_b64}</enc:CipherValue></enc:CipherData>
+    </enc:EncryptedKey>
+    <enc:EncryptedKey Id="EK2" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+      <enc:EncryptionMethod Algorithm="{kem_uri}"/>
+      <KeyInfo><KeyName>recipient-768</KeyName></KeyInfo>
+      <enc:CipherData><enc:CipherValue>{dummy_full_ct_b64}</enc:CipherValue></enc:CipherData>
+    </enc:EncryptedKey>
+  </KeyInfo>"#,
+                kem_uri = algorithm::ML_KEM_768,
+            ),
+        ),
+    ];
+
+    // Place the matching HMAC key FIRST in the manager, followed by ML-KEM keys.
+    let mut verify_mgr = KeysManager::new();
+    verify_mgr.add_key(hmac_key);
+    verify_mgr.add_key(ml_kem_512);
+    verify_mgr.add_key(ml_kem_768);
+
+    for (label, key_info_xml) in cases {
+        let injected = hmac_signed.replacen(
+            "<Object Id=\"object\">",
+            &format!("{key_info_xml}\n  <Object Id=\"object\">"),
+            1,
+        );
+
+        let ctx = DsigContext::new_permissive(verify_mgr.clone());
+        assert!(
+            verify::verify(&ctx, &injected).is_err(),
+            "{label}: verify() fast path must fail closed and not fall back to manager HMAC key"
+        );
+
+        let doc = uppsala::parse(&injected).expect("parse injected xml");
+        assert!(
+            verify::verify_document(&ctx, &doc).is_err(),
+            "{label}: verify_document() general path must fail closed and not fall back to manager HMAC key"
+        );
+
+        let all = verify::verify_all(&ctx, &injected).expect("verify_all returns per-sig results");
+        assert_eq!(all.len(), 1);
+        assert!(
+            matches!(all[0], VerifyResult::Invalid { .. }),
+            "{label}: verify_all() must report Invalid, got {:?}",
+            all[0]
+        );
+    }
+}
+
+/// Regression test: an HMAC key derived from an inline ML-KEM `<EncryptedKey>`
+/// must be rejected when trust anchors are configured (with
+/// `trusted_keys_only = false`, `insecure = false`, and
+/// `allow_raw_inline_keyinfo_with_trust_anchors = false`) across BOTH
+/// verification paths, and accepted only when the caller explicitly opts in.
+#[test]
+fn ml_kem_hmac_enforces_trust_anchor_policy_on_both_verify_paths() {
+    let priv_key = loader::generate_ml_kem_key(MlKemVariant::MlKem768)
+        .expect("generate ML-KEM-768")
+        .with_name("recipient");
+    let pub_key = public_only_from(&priv_key).with_name("recipient");
+
+    let mut sign_mgr = KeysManager::new();
+    sign_mgr.add_key(pub_key);
+    let tmpl = build_hmac_ml_kem_template(
+        algorithm::ML_KEM_768,
+        "<KeyInfo><KeyName>recipient</KeyName></KeyInfo>",
+    );
+    let signed = sign::sign(&DsigContext::new_permissive(sign_mgr), &tmpl).expect("sign");
+
+    let ca_der = std::fs::read(
+        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../test-data")).join("keys/cacert.der"),
+    )
+    .expect("read cacert.der");
+
+    let mut verify_mgr = KeysManager::new();
+    verify_mgr.add_key(priv_key);
+    verify_mgr.add_trusted_cert(ca_der);
+
+    let doc = uppsala::parse(&signed).expect("parse signed xml");
+
+    // 1. Trust anchors configured, default rejection of raw/inline-derived keys:
+    //    both verify() fast path and verify_document() general path MUST reject.
+    let anchored_ctx = DsigContext::new_permissive(verify_mgr.clone());
+    assert!(
+        matches!(verify::verify(&anchored_ctx, &signed), Err(Error::Key(_))),
+        "verify() fast path must reject inline-derived ML-KEM HMAC key when trust anchors are configured"
+    );
+    assert!(
+        matches!(
+            verify::verify_document(&anchored_ctx, &doc),
+            Err(Error::Key(_))
+        ),
+        "verify_document() general path must reject inline-derived ML-KEM HMAC key when trust anchors are configured"
+    );
+
+    // 2. Explicit opt-in via allow_raw_inline_keyinfo_with_trust_anchors = true:
+    //    both verification paths accept the signature.
+    let opt_in_ctx = DsigContext::new_permissive(verify_mgr.clone())
+        .with_allow_raw_inline_keyinfo_with_trust_anchors(true);
+    assert!(
+        matches!(
+            verify::verify(&opt_in_ctx, &signed).expect("verify with opt-in"),
+            VerifyResult::Valid { .. }
+        ),
+        "verify() should accept ML-KEM HMAC with explicit opt-in"
+    );
+    assert!(
+        matches!(
+            verify::verify_document(&opt_in_ctx, &doc).expect("verify_document with opt-in"),
+            VerifyResult::Valid { .. }
+        ),
+        "verify_document() should accept ML-KEM HMAC with explicit opt-in"
+    );
+
+    // 3. trusted_keys_only = true (DsigContext::new): inline EncryptedKey ignored -> fails.
+    let strict_ctx = DsigContext::new(verify_mgr);
+    assert!(
+        verify::verify(&strict_ctx, &signed).is_err(),
+        "trusted_keys_only must not accept inline ML-KEM EncryptedKey"
+    );
+    assert!(
+        verify::verify_document(&strict_ctx, &doc).is_err(),
+        "trusted_keys_only verify_document must not accept inline ML-KEM EncryptedKey"
+    );
+}
+
+/// Regression test: document-native signing APIs (`sign_document`,
+/// `sign_enveloped_document`, `sign_enveloped_document_with_node`) and
+/// `sign_enveloped_xml` support direct ML-KEM `<EncryptedKey>` HMAC signing.
+#[test]
+fn ml_kem_hmac_document_native_and_enveloped_signing_apis() {
+    let priv_key = loader::generate_ml_kem_key(MlKemVariant::MlKem768)
+        .expect("generate ML-KEM-768")
+        .with_name("doc-recipient");
+    let pub_key = public_only_from(&priv_key).with_name("doc-recipient");
+
+    let mut sign_mgr = KeysManager::new();
+    sign_mgr.add_key(pub_key);
+    let sign_ctx = DsigContext::new_permissive(sign_mgr);
+
+    let mut verify_mgr = KeysManager::new();
+    verify_mgr.add_key(priv_key);
+    let verify_ctx = DsigContext::new_permissive(verify_mgr);
+
+    // 1. sign_document on an enveloping template
+    let tmpl = build_hmac_ml_kem_template(
+        algorithm::ML_KEM_768,
+        "<KeyInfo><KeyName>doc-recipient</KeyName></KeyInfo>",
+    );
+    let mut doc = uppsala::parse(&tmpl).expect("parse template");
+    sign::sign_document(&sign_ctx, &mut doc).expect("sign_document with ML-KEM");
+    assert!(
+        matches!(
+            verify::verify_document(&verify_ctx, &doc).expect("verify_document"),
+            VerifyResult::Valid { .. }
+        ),
+        "sign_document output must verify via verify_document"
+    );
+    let serialized = doc.to_xml();
+    assert!(
+        matches!(
+            verify::verify(&verify_ctx, &serialized).expect("verify serialized"),
+            VerifyResult::Valid { .. }
+        ),
+        "sign_document output must verify via verify"
+    );
+
+    // 2. sign_enveloped_document & sign_enveloped_document_with_node
+    let key_info_xml = format!(
+        r#"<ds:KeyInfo><enc:EncryptedKey Id="EK" xmlns:enc="http://www.w3.org/2001/04/xmlenc#"><enc:EncryptionMethod Algorithm="{kem_uri}"/><ds:KeyInfo><ds:KeyName>doc-recipient</ds:KeyName></ds:KeyInfo><enc:CipherData><enc:CipherValue/></enc:CipherData></enc:EncryptedKey></ds:KeyInfo>"#,
+        kem_uri = algorithm::ML_KEM_768,
+    );
+    let opts = sign::EnvelopedSignatureOptions {
+        signature_method: algorithm::HMAC_SHA256,
+        digest_method: algorithm::SHA256,
+        c14n_method: algorithm::EXC_C14N,
+        reference_id: Some("payload-1"),
+        key_info_xml: Some(&key_info_xml),
+    };
+
+    let payload = r#"<Payload Id="payload-1"><Body>document-native ML-KEM</Body></Payload>"#;
+    let mut env_doc = uppsala::parse(payload).expect("parse payload");
+    sign::sign_enveloped_document(&sign_ctx, &mut env_doc, opts.clone())
+        .expect("sign_enveloped_document with ML-KEM");
+    assert!(
+        matches!(
+            verify::verify_document(&verify_ctx, &env_doc).expect("verify enveloped doc"),
+            VerifyResult::Valid { .. }
+        ),
+        "sign_enveloped_document output must verify"
+    );
+    assert!(
+        matches!(
+            verify::verify(&verify_ctx, &env_doc.to_xml()).expect("verify enveloped xml"),
+            VerifyResult::Valid { .. }
+        ),
+        "sign_enveloped_document serialized output must verify"
+    );
+
+    let mut env_doc2 = uppsala::parse(payload).expect("parse payload");
+    let sig_node = sign::sign_enveloped_document_with_node(&sign_ctx, &mut env_doc2, opts.clone())
+        .expect("sign_enveloped_document_with_node with ML-KEM");
+    assert!(env_doc2.element(sig_node).is_some());
+    assert!(
+        matches!(
+            verify::verify_document(&verify_ctx, &env_doc2).expect("verify enveloped doc2"),
+            VerifyResult::Valid { .. }
+        ),
+        "sign_enveloped_document_with_node output must verify"
+    );
+
+    // 3. sign_enveloped_xml
+    let env_xml =
+        sign::sign_enveloped_xml(&sign_ctx, payload, opts).expect("sign_enveloped_xml with ML-KEM");
+    assert!(
+        matches!(
+            verify::verify(&verify_ctx, &env_xml).expect("verify sign_enveloped_xml"),
+            VerifyResult::Valid { .. }
+        ),
+        "sign_enveloped_xml output must verify"
+    );
+}
+
+/// Regression test: `<EncryptedKey><CipherValue>` must be populated BEFORE
+/// computing `<Reference>` digests so templates containing `Reference URI="#EK"`
+/// or `Reference URI="#KI"` produce signatures whose reference digests verify.
+#[test]
+fn ml_kem_hmac_populates_cipher_value_before_reference_digests() {
+    let priv_key = loader::generate_ml_kem_key(MlKemVariant::MlKem768)
+        .expect("generate ML-KEM-768")
+        .with_name("digest-recipient");
+    let pub_key = public_only_from(&priv_key).with_name("digest-recipient");
+
+    let mut sign_mgr = KeysManager::new();
+    sign_mgr.add_key(pub_key);
+    let sign_ctx = DsigContext::new_permissive(sign_mgr);
+
+    let mut verify_mgr = KeysManager::new();
+    verify_mgr.add_key(priv_key);
+    let verify_ctx = DsigContext::new_permissive(verify_mgr);
+
+    for ref_uri in ["#EK", "#KI"] {
+        let tmpl = format!(
+            r##"<?xml version="1.0" encoding="UTF-8"?>
+<Signature xmlns="http://www.w3.org/2000/09/xmldsig#">
+  <SignedInfo>
+    <CanonicalizationMethod Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"/>
+    <SignatureMethod Algorithm="{hmac_uri}"/>
+    <Reference URI="#object">
+      <DigestMethod Algorithm="{sha256_uri}"/>
+      <DigestValue/>
+    </Reference>
+    <Reference URI="{ref_uri}">
+      <DigestMethod Algorithm="{sha256_uri}"/>
+      <DigestValue/>
+    </Reference>
+  </SignedInfo>
+  <SignatureValue/>
+  <KeyInfo Id="KI">
+    <enc:EncryptedKey Id="EK" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+      <enc:EncryptionMethod Algorithm="{kem_uri}"/>
+      <KeyInfo><KeyName>digest-recipient</KeyName></KeyInfo>
+      <enc:CipherData>
+        <enc:CipherValue/>
+      </enc:CipherData>
+    </enc:EncryptedKey>
+  </KeyInfo>
+  <Object Id="object">referenced encrypted key</Object>
+</Signature>"##,
+            hmac_uri = algorithm::HMAC_SHA256,
+            sha256_uri = algorithm::SHA256,
+            kem_uri = algorithm::ML_KEM_768,
+        );
+
+        // String-based signing path
+        let signed = sign::sign(&sign_ctx, &tmpl)
+            .unwrap_or_else(|e| panic!("sign with Reference {ref_uri}: {e}"));
+        assert!(
+            matches!(
+                verify::verify(&verify_ctx, &signed).expect("verify string-signed"),
+                VerifyResult::Valid { .. }
+            ),
+            "string-signed template referencing {ref_uri} must verify"
+        );
+
+        // Document-native signing path
+        let mut doc = uppsala::parse(&tmpl).expect("parse template");
+        sign::sign_document(&sign_ctx, &mut doc)
+            .unwrap_or_else(|e| panic!("sign_document with Reference {ref_uri}: {e}"));
+        assert!(
+            matches!(
+                verify::verify_document(&verify_ctx, &doc).expect("verify doc-signed"),
+                VerifyResult::Valid { .. }
+            ),
+            "document-signed template referencing {ref_uri} must verify"
+        );
+    }
+}
+
+/// Regression test: an empty `<KeyName/>` inside `<EncryptedKey><KeyInfo>` must
+/// be treated as absent so inline `<dsig11:DEREncodedKeyValue>` is preferred
+/// over manager fallback (matching XML-Enc).
+#[test]
+fn ml_kem_hmac_empty_key_name_uses_inline_der_encoded_key_value() {
+    let target_priv = loader::generate_ml_kem_key(MlKemVariant::MlKem768).expect("target key");
+    let other_priv = loader::generate_ml_kem_key(MlKemVariant::MlKem768).expect("other key");
+    let target_spki_b64 = base64::engine::general_purpose::STANDARD
+        .encode(target_priv.to_spki_der().expect("SPKI DER"));
+
+    let tmpl = build_hmac_ml_kem_template(
+        algorithm::ML_KEM_768,
+        &format!(
+            r#"<KeyInfo><KeyName/><dsig11:DEREncodedKeyValue xmlns:dsig11="http://www.w3.org/2009/xmldsig11#">{target_spki_b64}</dsig11:DEREncodedKeyValue></KeyInfo>"#
+        ),
+    );
+
+    let mut target_verify_mgr = KeysManager::new();
+    target_verify_mgr.add_key(target_priv);
+    let target_verify_ctx = DsigContext::new_permissive(target_verify_mgr);
+
+    let mut other_verify_mgr = KeysManager::new();
+    other_verify_mgr.add_key(other_priv.clone());
+    let other_verify_ctx = DsigContext::new_permissive(other_verify_mgr);
+
+    // Case 1: empty KeysManager -> must succeed using inline DEREncodedKeyValue
+    let empty_sign_ctx = DsigContext::new_permissive(KeysManager::new());
+    let signed_empty = sign::sign(&empty_sign_ctx, &tmpl)
+        .expect("empty KeyName with inline DEREncodedKeyValue should sign with empty manager");
+    assert!(matches!(
+        verify::verify(&target_verify_ctx, &signed_empty).expect("verify"),
+        VerifyResult::Valid { .. }
+    ));
+
+    // Case 2: manager has another same-variant key -> must still encapsulate to
+    // the inline recipient key, NOT the manager key.
+    let mut other_sign_mgr = KeysManager::new();
+    other_sign_mgr.add_key(other_priv);
+    let other_sign_ctx = DsigContext::new_permissive(other_sign_mgr);
+    let signed_with_other = sign::sign(&other_sign_ctx, &tmpl)
+        .expect("empty KeyName with inline DEREncodedKeyValue should prefer inline key");
+    assert!(matches!(
+        verify::verify(&target_verify_ctx, &signed_with_other).expect("verify target"),
+        VerifyResult::Valid { .. }
+    ));
+    assert!(matches!(
+        verify::verify(&other_verify_ctx, &signed_with_other).expect("verify other"),
+        VerifyResult::Invalid { .. }
+    ));
+
+    // Case 3: document-native path with empty KeyName + inline key
+    let mut doc = uppsala::parse(&tmpl).expect("parse template");
+    sign::sign_document(&other_sign_ctx, &mut doc)
+        .expect("sign_document with empty KeyName + inline key");
+    assert!(matches!(
+        verify::verify_document(&target_verify_ctx, &doc).expect("verify doc target"),
+        VerifyResult::Valid { .. }
+    ));
+}
+
+/// Regression test: locally-declared namespace prefix on `<k:CipherValue xmlns:k="..."/>`
+/// inside an ML-KEM XML-DSig template is preserved so verification finds it.
+#[test]
+fn ml_kem_hmac_preserves_local_namespace_on_cipher_value() {
+    let priv_key = loader::generate_ml_kem_key(MlKemVariant::MlKem768)
+        .expect("generate ML-KEM-768")
+        .with_name("local-ns-recipient");
+    let pub_key = public_only_from(&priv_key).with_name("local-ns-recipient");
+
+    let tmpl = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?>
+<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+  <ds:SignedInfo>
+    <ds:CanonicalizationMethod Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"/>
+    <ds:SignatureMethod Algorithm="{hmac_uri}"/>
+    <ds:Reference URI="#object">
+      <ds:DigestMethod Algorithm="{sha256_uri}"/>
+      <ds:DigestValue/>
+    </ds:Reference>
+  </ds:SignedInfo>
+  <ds:SignatureValue/>
+  <ds:KeyInfo>
+    <xenc:EncryptedKey Id="EK" xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">
+      <xenc:EncryptionMethod Algorithm="{kem_uri}"/>
+      <ds:KeyInfo><ds:KeyName>local-ns-recipient</ds:KeyName></ds:KeyInfo>
+      <xenc:CipherData>
+        <k:CipherValue xmlns:k="http://www.w3.org/2001/04/xmlenc#"/>
+      </xenc:CipherData>
+    </xenc:EncryptedKey>
+  </ds:KeyInfo>
+  <ds:Object Id="object">local ns payload</ds:Object>
+</ds:Signature>"##,
+        hmac_uri = algorithm::HMAC_SHA256,
+        sha256_uri = algorithm::SHA256,
+        kem_uri = algorithm::ML_KEM_768,
+    );
+
+    let mut sign_mgr = KeysManager::new();
+    sign_mgr.add_key(pub_key);
+    let signed = sign::sign(&DsigContext::new_permissive(sign_mgr), &tmpl).expect("sign");
+    assert!(signed.contains(r#"<k:CipherValue xmlns:k="http://www.w3.org/2001/04/xmlenc#">"#));
+    assert!(signed.contains("</k:CipherValue>"));
+
+    let mut verify_mgr = KeysManager::new();
+    verify_mgr.add_key(priv_key);
+    assert!(matches!(
+        verify::verify(&DsigContext::new_permissive(verify_mgr), &signed).expect("verify"),
+        VerifyResult::Valid { .. }
+    ));
+}

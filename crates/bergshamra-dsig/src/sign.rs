@@ -89,183 +89,234 @@ fn sign_owned_with_target(
     signature_target: impl Fn(&Document<'_>) -> Option<NodeId>,
     scope_key_info_to_target: bool,
 ) -> Result<String, Error> {
-    let doc = uppsala::parse(&result_xml).map_err(|e| Error::XmlParse(e.to_string()))?;
-
-    // Build ID map
+    // When an HMAC signature's <KeyInfo> carries an empty ML-KEM <EncryptedKey>,
+    // encapsulate and populate its <CipherValue> BEFORE computing any
+    // <Reference> digests so templates referencing #EK or its <KeyInfo>
+    // ancestor digest the populated encapsulation ciphertext. The loop runs
+    // once in the common non-ML-KEM case and restarts once after populating
+    // the ML-KEM <CipherValue>.
+    let mut ml_kem_hmac_secret: Option<zeroize::Zeroizing<Vec<u8>>> = None;
     let mut id_attrs: Vec<&str> = vec!["Id", "ID", "id", "AssertionID"];
     let extra: Vec<&str> = ctx.id_attrs.iter().map(|s| s.as_str()).collect();
     id_attrs.extend(extra);
-    let initial_id_map = build_id_map(&doc, &id_attrs)?;
 
-    // Find Signature element
-    let sig_node =
-        signature_target(&doc).ok_or_else(|| Error::MissingElement("Signature".into()))?;
-    let signed_info = find_child_element(&doc, sig_node, ns::DSIG, ns::node::SIGNED_INFO)
-        .ok_or_else(|| Error::MissingElement("SignedInfo".into()))?;
+    let (c14n_mode, inclusive_prefixes, sig_method_uri, ref_count) = loop {
+        let doc = uppsala::parse(&result_xml).map_err(|e| Error::XmlParse(e.to_string()))?;
 
-    // Read CanonicalizationMethod
-    let c14n_method = find_child_element(
-        &doc,
-        signed_info,
-        ns::DSIG,
-        ns::node::CANONICALIZATION_METHOD,
-    )
-    .ok_or_else(|| Error::MissingElement("CanonicalizationMethod".into()))?;
-    let c14n_uri = doc
-        .element(c14n_method)
-        .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
-        .ok_or_else(|| Error::MissingAttribute("Algorithm on CanonicalizationMethod".into()))?
-        .to_owned();
-    let c14n_mode = C14nMode::from_uri(&c14n_uri)
-        .ok_or_else(|| Error::UnsupportedAlgorithm(format!("C14N: {c14n_uri}")))?;
-    let inclusive_prefixes = read_inclusive_prefixes(&doc, c14n_method);
+        // Build ID map
+        let initial_id_map = build_id_map(&doc, &id_attrs)?;
 
-    // Read SignatureMethod
-    let sig_method = find_child_element(&doc, signed_info, ns::DSIG, ns::node::SIGNATURE_METHOD)
-        .ok_or_else(|| Error::MissingElement("SignatureMethod".into()))?;
-    let sig_method_uri = doc
-        .element(sig_method)
-        .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
-        .ok_or_else(|| Error::MissingAttribute("Algorithm on SignatureMethod".into()))?
-        .to_owned();
+        // Find Signature element
+        let sig_node =
+            signature_target(&doc).ok_or_else(|| Error::MissingElement("Signature".into()))?;
+        let signed_info = find_child_element(&doc, sig_node, ns::DSIG, ns::node::SIGNED_INFO)
+            .ok_or_else(|| Error::MissingElement("SignedInfo".into()))?;
 
-    // Process each Reference to compute digests.
-    // Reuse the initial parsed document for `ref_idx == 0` (nothing has been
-    // modified yet!), and only re-parse for subsequent references so they see
-    // earlier DigestValues.
-    let ref_count = find_child_elements(&doc, signed_info, ns::DSIG, ns::node::REFERENCE).len();
+        // Read CanonicalizationMethod
+        let c14n_method = find_child_element(
+            &doc,
+            signed_info,
+            ns::DSIG,
+            ns::node::CANONICALIZATION_METHOD,
+        )
+        .ok_or_else(|| Error::MissingElement("CanonicalizationMethod".into()))?;
+        let c14n_uri = doc
+            .element(c14n_method)
+            .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
+            .ok_or_else(|| Error::MissingAttribute("Algorithm on CanonicalizationMethod".into()))?
+            .to_owned();
+        let c14n_mode = C14nMode::from_uri(&c14n_uri)
+            .ok_or_else(|| Error::UnsupportedAlgorithm(format!("C14N: {c14n_uri}")))?;
+        let inclusive_prefixes = read_inclusive_prefixes(&doc, c14n_method);
 
-    // Handle ref_idx == 0 using the already-parsed `doc` before dropping it.
-    let mut first_ref_replacement: Option<(Option<ElementReplacement>, bool, String)> = None;
-    if ref_count > 0 {
-        let cur_refs = find_child_elements(&doc, signed_info, ns::DSIG, ns::node::REFERENCE);
-        let reference = cur_refs[0];
-        let uri = doc
-            .element(reference)
-            .and_then(|e| e.get_attribute(ns::attr::URI))
-            .unwrap_or("");
-        if !uri.starts_with("cid:") {
-            let digest_method =
-                find_child_element(&doc, reference, ns::DSIG, ns::node::DIGEST_METHOD)
-                    .ok_or_else(|| Error::MissingElement("DigestMethod".into()))?;
-            let digest_uri = doc
-                .element(digest_method)
-                .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
-                .ok_or_else(|| Error::MissingAttribute("Algorithm on DigestMethod".into()))?;
-            let transforms_node =
-                find_child_element(&doc, reference, ns::DSIG, ns::node::TRANSFORMS);
+        // Read SignatureMethod
+        let sig_method =
+            find_child_element(&doc, signed_info, ns::DSIG, ns::node::SIGNATURE_METHOD)
+                .ok_or_else(|| Error::MissingElement("SignatureMethod".into()))?;
+        let sig_method_uri = doc
+            .element(sig_method)
+            .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
+            .ok_or_else(|| Error::MissingAttribute("Algorithm on SignatureMethod".into()))?
+            .to_owned();
 
-            let fast_digest = reference_node_set_for_fast(&doc, &initial_id_map, uri)?
-                .and_then(|(node_set, resolved_node)| {
-                    try_fast_reference_digest(
-                        &doc,
-                        sig_node,
-                        node_set,
-                        resolved_node,
-                        transforms_node,
-                        digest_uri,
-                    )
-                    .transpose()
-                })
-                .transpose()?;
+        // Populate ML-KEM <EncryptedKey><CipherValue> before computing Reference
+        // digests so references to #EK or <KeyInfo> cover the ciphertext.
+        if ml_kem_hmac_secret.is_none()
+            && ctx.hsm_signer.is_none()
+            && bergshamra_crypto::sign::is_hmac_algorithm(&sig_method_uri)
+        {
+            if let Some((ek_node_id, ek_uri, ek_cv_id)) =
+                find_ml_kem_encrypted_key_for_sig(&doc, sig_node)?
+            {
+                let (kem_ciphertext, shared_secret) =
+                    encapsulate_ml_kem_for_hmac(ctx, &doc, ek_node_id, ek_uri)?;
+                use base64::Engine as _;
+                let kem_b64 = base64::engine::general_purpose::STANDARD.encode(&kem_ciphertext);
+                let ek_cv_range = doc
+                    .node_range(ek_cv_id)
+                    .ok_or_else(|| Error::XmlStructure("missing CipherValue byte range".into()))?;
+                let ek_replacement =
+                    format_cipher_value_element_range(&result_xml, &ek_cv_range, &kem_b64);
+                drop(doc);
+                result_xml.replace_range(ek_cv_range, &ek_replacement);
+                ml_kem_hmac_secret = Some(shared_secret);
+                continue;
+            }
+        }
 
-            let computed = if let Some(computed) = fast_digest {
-                computed
-            } else {
-                let mut data = if uri.is_empty() {
-                    let ns = NodeSet::all_without_comments(&doc);
-                    bergshamra_transforms::TransformData::xml_borrowed(&result_xml, Some(ns))
-                } else if let Some(fragment) = bergshamra_xml::xpath::parse_same_document_ref(uri) {
-                    if fragment == "xpointer(/)" {
-                        bergshamra_transforms::TransformData::xml_borrowed(&result_xml, None)
-                    } else {
-                        let is_xpointer =
-                            bergshamra_xml::xpath::parse_xpointer_id(fragment).is_some();
-                        let frag_id =
-                            bergshamra_xml::xpath::parse_xpointer_id(fragment).unwrap_or(fragment);
-                        let resolved_id =
-                            bergshamra_xml::xpath::resolve_id(&doc, &initial_id_map, frag_id)?;
-                        let ns = if is_xpointer {
-                            NodeSet::tree_with_comments(resolved_id, &doc)
-                        } else {
-                            NodeSet::tree_without_comments(resolved_id, &doc)
-                        };
-                        bergshamra_transforms::TransformData::xml_borrowed(&result_xml, Some(ns))
-                    }
+        // Process each Reference to compute digests.
+        // Reuse the initial parsed document for `ref_idx == 0` (nothing has been
+        // modified yet!), and only re-parse for subsequent references so they see
+        // earlier DigestValues.
+        let ref_count = find_child_elements(&doc, signed_info, ns::DSIG, ns::node::REFERENCE).len();
+
+        // Handle ref_idx == 0 using the already-parsed `doc` before dropping it.
+        let mut first_ref_replacement: Option<(Option<ElementReplacement>, bool, String)> = None;
+        if ref_count > 0 {
+            let cur_refs = find_child_elements(&doc, signed_info, ns::DSIG, ns::node::REFERENCE);
+            let reference = cur_refs[0];
+            let uri = doc
+                .element(reference)
+                .and_then(|e| e.get_attribute(ns::attr::URI))
+                .unwrap_or("");
+            if !uri.starts_with("cid:") {
+                let digest_method =
+                    find_child_element(&doc, reference, ns::DSIG, ns::node::DIGEST_METHOD)
+                        .ok_or_else(|| Error::MissingElement("DigestMethod".into()))?;
+                let digest_uri = doc
+                    .element(digest_method)
+                    .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
+                    .ok_or_else(|| Error::MissingAttribute("Algorithm on DigestMethod".into()))?;
+                let transforms_node =
+                    find_child_element(&doc, reference, ns::DSIG, ns::node::TRANSFORMS);
+
+                let fast_digest = reference_node_set_for_fast(&doc, &initial_id_map, uri)?
+                    .and_then(|(node_set, resolved_node)| {
+                        try_fast_reference_digest(
+                            &doc,
+                            sig_node,
+                            node_set,
+                            resolved_node,
+                            transforms_node,
+                            digest_uri,
+                        )
+                        .transpose()
+                    })
+                    .transpose()?;
+
+                let computed = if let Some(computed) = fast_digest {
+                    computed
                 } else {
-                    let mut resolved = None;
-                    for (map_url, file_path) in &ctx.url_maps {
-                        if url_map_matches(uri, map_url) {
-                            let bytes = std::fs::read(file_path)
-                                .map_err(|e| Error::Other(format!("url-map {file_path}: {e}")))?;
-                            resolved = Some(bergshamra_transforms::TransformData::Binary(bytes));
-                            break;
+                    let mut data = if uri.is_empty() {
+                        let ns = NodeSet::all_without_comments(&doc);
+                        bergshamra_transforms::TransformData::xml_borrowed(&result_xml, Some(ns))
+                    } else if let Some(fragment) =
+                        bergshamra_xml::xpath::parse_same_document_ref(uri)
+                    {
+                        if fragment == "xpointer(/)" {
+                            bergshamra_transforms::TransformData::xml_borrowed(&result_xml, None)
+                        } else {
+                            let is_xpointer =
+                                bergshamra_xml::xpath::parse_xpointer_id(fragment).is_some();
+                            let frag_id = bergshamra_xml::xpath::parse_xpointer_id(fragment)
+                                .unwrap_or(fragment);
+                            let resolved_id =
+                                bergshamra_xml::xpath::resolve_id(&doc, &initial_id_map, frag_id)?;
+                            let ns = if is_xpointer {
+                                NodeSet::tree_with_comments(resolved_id, &doc)
+                            } else {
+                                NodeSet::tree_without_comments(resolved_id, &doc)
+                            };
+                            bergshamra_transforms::TransformData::xml_borrowed(
+                                &result_xml,
+                                Some(ns),
+                            )
+                        }
+                    } else {
+                        let mut resolved = None;
+                        for (map_url, file_path) in &ctx.url_maps {
+                            if url_map_matches(uri, map_url) {
+                                let bytes = std::fs::read(file_path).map_err(|e| {
+                                    Error::Other(format!("url-map {file_path}: {e}"))
+                                })?;
+                                resolved =
+                                    Some(bergshamra_transforms::TransformData::Binary(bytes));
+                                break;
+                            }
+                        }
+                        if resolved.is_none() {
+                            if let Some(bytes) =
+                                read_signing_relative_reference_uri(uri, ctx.base_dir.as_deref())?
+                            {
+                                resolved =
+                                    Some(bergshamra_transforms::TransformData::Binary(bytes));
+                            }
+                        }
+                        resolved
+                            .ok_or_else(|| Error::InvalidUri(format!("unsupported URI: {uri}")))?
+                    };
+
+                    if let Some(transforms_id) = transforms_node {
+                        for t_node in doc.children(transforms_id) {
+                            let is_transform = doc
+                                .element(t_node)
+                                .is_some_and(|e| &*e.name.local_name == ns::node::TRANSFORM);
+                            if !is_transform {
+                                continue;
+                            }
+                            let t_uri = doc
+                                .element(t_node)
+                                .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
+                                .unwrap_or("");
+                            data = crate::verify::apply_transform(
+                                t_uri, data, t_node, sig_node, &doc,
+                            )?;
                         }
                     }
-                    if resolved.is_none() {
-                        if let Some(bytes) =
-                            read_signing_relative_reference_uri(uri, ctx.base_dir.as_deref())?
-                        {
-                            resolved = Some(bergshamra_transforms::TransformData::Binary(bytes));
-                        }
-                    }
-                    resolved.ok_or_else(|| Error::InvalidUri(format!("unsupported URI: {uri}")))?
+
+                    let bytes = data.to_binary()?;
+                    let computed = digest::digest(digest_uri, &bytes)?;
+                    drop(bytes);
+                    computed
                 };
 
-                if let Some(transforms_id) = transforms_node {
-                    for t_node in doc.children(transforms_id) {
-                        let is_transform = doc
-                            .element(t_node)
-                            .is_some_and(|e| &*e.name.local_name == ns::node::TRANSFORM);
-                        if !is_transform {
-                            continue;
-                        }
-                        let t_uri = doc
-                            .element(t_node)
-                            .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
-                            .unwrap_or("");
-                        data = crate::verify::apply_transform(t_uri, data, t_node, sig_node, &doc)?;
+                use base64::Engine;
+                let digest_b64 = base64::engine::general_purpose::STANDARD.encode(&computed);
+                let mut needs_digest_fallback = false;
+                let digest_replacement = if let Some(digest_value_id) =
+                    find_child_element(&doc, reference, ns::DSIG, ns::node::DIGEST_VALUE)
+                {
+                    let digest_value_text = doc.text_content_deep(digest_value_id);
+                    if digest_value_text.trim().is_empty() {
+                        empty_element_replacement(&result_xml, &doc, digest_value_id, "DigestValue")
+                    } else {
+                        None
                     }
-                }
-
-                let bytes = data.to_binary()?;
-                let computed = digest::digest(digest_uri, &bytes)?;
-                drop(bytes);
-                computed
-            };
-
-            use base64::Engine;
-            let digest_b64 = base64::engine::general_purpose::STANDARD.encode(&computed);
-            let mut needs_digest_fallback = false;
-            let digest_replacement = if let Some(digest_value_id) =
-                find_child_element(&doc, reference, ns::DSIG, ns::node::DIGEST_VALUE)
-            {
-                let digest_value_text = doc.text_content_deep(digest_value_id);
-                if digest_value_text.trim().is_empty() {
-                    empty_element_replacement(&result_xml, &doc, digest_value_id, "DigestValue")
                 } else {
+                    needs_digest_fallback = true;
                     None
-                }
-            } else {
-                needs_digest_fallback = true;
-                None
-            };
-            first_ref_replacement = Some((digest_replacement, needs_digest_fallback, digest_b64));
+                };
+                first_ref_replacement =
+                    Some((digest_replacement, needs_digest_fallback, digest_b64));
+            }
         }
-    }
-    drop(doc);
-    // DigestValue and SignatureValue inserts are small. Reserving after the
-    // initial parse keeps later in-place replacements from reallocating while a
-    // document tree is live.
-    result_xml.reserve(4096);
+        drop(doc);
+        // DigestValue and SignatureValue inserts are small. Reserving after the
+        // initial parse keeps later in-place replacements from reallocating while a
+        // document tree is live.
+        result_xml.reserve(4096);
 
-    if let Some((digest_replacement, needs_digest_fallback, digest_b64)) = first_ref_replacement {
-        if let Some(replacement) = digest_replacement {
-            replace_element_in_place(&mut result_xml, replacement, &digest_b64);
-        } else if needs_digest_fallback {
-            replace_first_empty_element_in_place(&mut result_xml, "DigestValue", &digest_b64);
+        if let Some((digest_replacement, needs_digest_fallback, digest_b64)) = first_ref_replacement
+        {
+            if let Some(replacement) = digest_replacement {
+                replace_element_in_place(&mut result_xml, replacement, &digest_b64);
+            } else if needs_digest_fallback {
+                replace_first_empty_element_in_place(&mut result_xml, "DigestValue", &digest_b64);
+            }
         }
-    }
+
+        break (c14n_mode, inclusive_prefixes, sig_method_uri, ref_count);
+    };
 
     for ref_idx in 1..ref_count {
         // Re-parse current state so same-document refs see filled DigestValues
@@ -439,7 +490,6 @@ fn sign_owned_with_target(
     )?;
 
     // Sign
-    let mut ml_kem_cipher_replacement: Option<(std::ops::Range<usize>, String)> = None;
     let signature = if let Some(ref hsm_signer) = ctx.hsm_signer {
         // HSM signer path — key material stays on the HSM.
         // The HSM signer already knows its algorithm, so we skip PQ context
@@ -474,30 +524,10 @@ fn sign_owned_with_target(
         )
         .ok_or_else(|| Error::MissingElement("SignatureMethod".into()))?;
 
-        // Check for an HMAC signature whose KeyInfo carries an empty ML-KEM
-        // EncryptedKey: encapsulate a fresh shared secret to the recipient's
-        // ML-KEM public key and use it directly as the HMAC key.
-        let ml_kem_ek = if bergshamra_crypto::sign::is_hmac_algorithm(&sig_method_uri) {
-            find_ml_kem_encrypted_key_for_sig(&updated_doc, updated_sig)?
-        } else {
-            None
-        };
-
-        let signing_key = if let Some((ek_node_id, ek_uri, ek_cv_id)) = ml_kem_ek {
-            let (kem_ciphertext, shared_secret) =
-                encapsulate_ml_kem_for_hmac(ctx, &updated_doc, ek_node_id, ek_uri)?;
-            use base64::Engine as _;
-            let kem_b64 = base64::engine::general_purpose::STANDARD.encode(&kem_ciphertext);
-            let ek_cv_range = updated_doc
-                .node_range(ek_cv_id)
-                .ok_or_else(|| Error::XmlStructure("missing CipherValue byte range".into()))?;
-            ml_kem_cipher_replacement = Some((
-                ek_cv_range.clone(),
-                format_cipher_value_element_range(&result_xml, &ek_cv_range, &kem_b64),
-            ));
+        let signing_key = if let Some(ref shared_secret) = ml_kem_hmac_secret {
             kryptering::SoftwareKey::from_symmetric_bytes(
                 kryptering::KeyAlgorithm::Hmac,
-                &shared_secret,
+                shared_secret,
             )
             .map_err(crate::map_kryptering_err)?
         } else {
@@ -597,26 +627,8 @@ fn sign_owned_with_target(
     };
     drop(updated_doc);
 
-    let used_ml_kem_hmac = ml_kem_cipher_replacement.is_some();
-    if let Some((ek_range, ek_replacement)) = ml_kem_cipher_replacement {
-        if let Some(sig_rep) = signature_replacement {
-            let mut w = XmlWriter::new();
-            w.start_element(&sig_rep.tag, &[]);
-            w.text(&sig_b64);
-            w.end_element(&sig_rep.tag);
-            let sig_xml = w.into_string();
-            let mut edits = vec![(sig_rep.range, sig_xml), (ek_range, ek_replacement)];
-            edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
-            for (range, replacement) in edits {
-                result_xml.replace_range(range, &replacement);
-            }
-        } else {
-            result_xml.replace_range(ek_range, &ek_replacement);
-            if needs_signature_fallback {
-                replace_first_empty_element_in_place(&mut result_xml, "SignatureValue", &sig_b64);
-            }
-        }
-    } else if let Some(replacement) = signature_replacement {
+    let used_ml_kem_hmac = ml_kem_hmac_secret.is_some();
+    if let Some(replacement) = signature_replacement {
         replace_element_in_place(&mut result_xml, replacement, &sig_b64);
     } else if needs_signature_fallback {
         replace_first_empty_element_in_place(&mut result_xml, "SignatureValue", &sig_b64);
@@ -843,6 +855,8 @@ pub fn build_enveloped_signature_from_digest(
         .ok_or_else(|| Error::MissingElement("Signature".into()))?;
     let signed_info = find_child_element(&sig_doc, sig_node, ns::DSIG, ns::node::SIGNED_INFO)
         .ok_or_else(|| Error::MissingElement("SignedInfo".into()))?;
+    let ml_kem_hmac_secret =
+        populate_ml_kem_encrypted_key_document(ctx, &mut sig_doc, sig_node, sig_method)?;
 
     let signed_info_ns = NodeSet::tree_without_comments(signed_info, &sig_doc);
     let c14n_signed_info = bergshamra_c14n::canonicalize_doc(
@@ -866,10 +880,18 @@ pub fn build_enveloped_signature_from_digest(
             .sign(&c14n_signed_info)
             .map_err(crate::map_kryptering_err)?
     } else {
-        let key_ref = ctx.keys_manager.first_key()?;
-        let signing_key = key_ref
-            .to_signing_key()?
-            .ok_or_else(|| Error::Key("no signing key".into()))?;
+        let signing_key = if let Some(ref shared_secret) = ml_kem_hmac_secret {
+            kryptering::SoftwareKey::from_symmetric_bytes(
+                kryptering::KeyAlgorithm::Hmac,
+                shared_secret,
+            )
+            .map_err(crate::map_kryptering_err)?
+        } else {
+            let key_ref = ctx.keys_manager.first_key()?;
+            key_ref
+                .to_signing_key()?
+                .ok_or_else(|| Error::Key("no signing key".into()))?
+        };
         let sig_alg = bergshamra_crypto::sign::from_uri_with_context(sig_method, None)?;
         sig_alg.sign(&signing_key, &c14n_signed_info)?
     };
@@ -880,7 +902,7 @@ pub fn build_enveloped_signature_from_digest(
     replace_element_text(&mut sig_doc, sig_value_id, sig_b64);
 
     let compact = uppsala::XmlWriteOptions::compact();
-    if ctx.hsm_signer.is_none() {
+    if ctx.hsm_signer.is_none() && ml_kem_hmac_secret.is_none() {
         let key = ctx.keys_manager.first_key()?;
         if !key.x509_chain.is_empty() {
             populate_x509_data_document(&mut sig_doc, sig_node, &key.x509_chain);
@@ -1322,6 +1344,12 @@ pub fn sign_document_node(
         .ok_or_else(|| Error::MissingAttribute("Algorithm on SignatureMethod".into()))?
         .to_owned();
 
+    // Populate ML-KEM <EncryptedKey><CipherValue> before computing Reference
+    // digests so templates referencing #EK or its <KeyInfo> ancestor cover the
+    // encapsulation ciphertext.
+    let ml_kem_hmac_secret =
+        populate_ml_kem_encrypted_key_document(ctx, doc, sig_node, &sig_method_uri)?;
+
     let references = find_child_elements(doc, signed_info, ns::DSIG, ns::node::REFERENCE);
     for reference in references {
         let uri = doc
@@ -1404,10 +1432,18 @@ pub fn sign_document_node(
             .sign(&c14n_signed_info)
             .map_err(crate::map_kryptering_err)?
     } else {
-        let key_ref = ctx.keys_manager.first_key()?;
-        let signing_key = key_ref
-            .to_signing_key()?
-            .ok_or_else(|| Error::Key("no signing key".into()))?;
+        let signing_key = if let Some(ref shared_secret) = ml_kem_hmac_secret {
+            kryptering::SoftwareKey::from_symmetric_bytes(
+                kryptering::KeyAlgorithm::Hmac,
+                shared_secret,
+            )
+            .map_err(crate::map_kryptering_err)?
+        } else {
+            let key_ref = ctx.keys_manager.first_key()?;
+            key_ref
+                .to_signing_key()?
+                .ok_or_else(|| Error::Key("no signing key".into()))?
+        };
 
         let pq_context: Option<Vec<u8>> =
             if bergshamra_crypto::sign::is_pq_algorithm(&sig_method_uri) {
@@ -1475,7 +1511,7 @@ pub fn sign_document_node(
         replace_element_text(doc, sig_value_id, sig_b64);
     }
 
-    if ctx.hsm_signer.is_none() {
+    if ctx.hsm_signer.is_none() && ml_kem_hmac_secret.is_none() {
         let key = ctx.keys_manager.first_key()?;
         if !key.x509_chain.is_empty() {
             populate_x509_data_document(doc, sig_node, &key.x509_chain);
@@ -2098,13 +2134,39 @@ fn pname(prefix: &str, local: &str) -> String {
 /// Extract namespace prefix from a raw XML tag fragment like `<ds:SignatureValue/>`.
 fn extract_tag_prefix<'a>(xml_fragment: &'a str, local_name: &str) -> &'a str {
     let trimmed = xml_fragment.trim_start_matches('<');
-    if let Some(colon_pos) = trimmed.find(':') {
-        let after_colon = &trimmed[colon_pos + 1..];
-        if after_colon.starts_with(local_name) {
-            return &trimmed[..colon_pos];
+    let name_end = trimmed
+        .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+        .unwrap_or(trimmed.len());
+    let qname = &trimmed[..name_end];
+    if let Some((prefix, local)) = qname.split_once(':') {
+        if local == local_name {
+            return prefix;
         }
     }
     ""
+}
+
+/// Extract the borrowed opening-tag prefix and whether a closing `>` must be
+/// appended (true for self-closing tags like `<k:CipherValue xmlns:k="..."/>`).
+fn open_tag_parts(raw_xml: &str) -> (&str, bool) {
+    let mut quote: Option<u8> = None;
+    for (i, &b) in raw_xml.as_bytes().iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => {
+                let inner = &raw_xml[..i];
+                return if let Some(before_slash) = inner.strip_suffix('/') {
+                    (before_slash.trim_end(), true)
+                } else {
+                    (&raw_xml[..=i], false)
+                };
+            }
+            None => {}
+        }
+    }
+    (raw_xml, false)
 }
 
 /// Extract the opening tag from a raw XML fragment, preserving all attributes
@@ -2112,12 +2174,14 @@ fn extract_tag_prefix<'a>(xml_fragment: &'a str, local_name: &str) -> &'a str {
 ///
 /// E.g. `<dsig11:Foo xmlns:dsig11="..."/>` → `<dsig11:Foo xmlns:dsig11="...">`
 fn extract_open_tag(raw_xml: &str) -> String {
-    if let Some(slash_gt) = raw_xml.find("/>") {
-        format!("{}>", &raw_xml[..slash_gt])
-    } else if let Some(gt) = raw_xml.find('>') {
-        raw_xml[..=gt].to_string()
+    let (slice, needs_gt) = open_tag_parts(raw_xml);
+    if needs_gt {
+        let mut s = String::with_capacity(slice.len() + 1);
+        s.push_str(slice);
+        s.push('>');
+        s
     } else {
-        raw_xml.to_string()
+        slice.to_string()
     }
 }
 
@@ -2765,6 +2829,35 @@ fn encrypt_session_key_in_template(
     Ok(result)
 }
 
+/// If `sig_method_uri` is HMAC and `sig_node`'s `<KeyInfo>` carries an empty
+/// ML-KEM `<EncryptedKey>`, encapsulate a fresh shared secret to the
+/// recipient's ML-KEM public key, populate `<CipherValue>` in place, and
+/// return the 32-byte shared secret.
+fn populate_ml_kem_encrypted_key_document(
+    ctx: &DsigContext,
+    doc: &mut Document<'_>,
+    sig_node: NodeId,
+    sig_method_uri: &str,
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, Error> {
+    if ctx.hsm_signer.is_some() || !bergshamra_crypto::sign::is_hmac_algorithm(sig_method_uri) {
+        return Ok(None);
+    }
+    let (ek_cv_id, kem_ciphertext, shared_secret) = {
+        let Some((ek_node_id, ek_uri, ek_cv_id)) =
+            find_ml_kem_encrypted_key_for_sig(doc, sig_node)?
+        else {
+            return Ok(None);
+        };
+        let (kem_ciphertext, shared_secret) =
+            encapsulate_ml_kem_for_hmac(ctx, doc, ek_node_id, ek_uri)?;
+        (ek_cv_id, kem_ciphertext, shared_secret)
+    };
+    use base64::Engine as _;
+    let kem_b64 = base64::engine::general_purpose::STANDARD.encode(&kem_ciphertext);
+    replace_element_text(doc, ek_cv_id, kem_b64);
+    Ok(Some(shared_secret))
+}
+
 /// Inspect `<Signature><ds:KeyInfo>` for a direct ML-KEM `<EncryptedKey>` used
 /// to encapsulate an ephemeral HMAC signing key.
 ///
@@ -2778,7 +2871,7 @@ fn find_ml_kem_encrypted_key_for_sig<'a>(
         return Ok(None);
     };
 
-    let mut encrypted_keys = Vec::new();
+    let mut encrypted_key_count: usize = 0;
     let mut ml_kem_ek: Option<(NodeId, &'a str, NodeId)> = None;
 
     for child_id in doc.children(ki_id) {
@@ -2790,7 +2883,7 @@ fn find_ml_kem_encrypted_key_for_sig<'a>(
         if child_local != ns::node::ENCRYPTED_KEY || (child_ns != ns::ENC && !child_ns.is_empty()) {
             continue;
         }
-        encrypted_keys.push(child_id);
+        encrypted_key_count += 1;
 
         let Some(enc_method) =
             find_child_element(doc, child_id, ns::ENC, ns::node::ENCRYPTION_METHOD)
@@ -2822,7 +2915,7 @@ fn find_ml_kem_encrypted_key_for_sig<'a>(
         }
     }
 
-    if ml_kem_ek.is_some() && encrypted_keys.len() > 1 {
+    if ml_kem_ek.is_some() && encrypted_key_count > 1 {
         return Err(Error::Crypto(
             "multi-recipient signing with direct ML-KEM EncryptedKey is not supported".into(),
         ));
@@ -2835,7 +2928,7 @@ fn find_ml_kem_encrypted_key_for_sig<'a>(
 /// `<ds:KeyInfo>` and encapsulate a fresh 32-byte shared secret to use as the
 /// ephemeral HMAC signing key.
 ///
-/// Lookup order matches XML-Enc: strict `<ds:KeyName>` match, inline
+/// Lookup order matches XML-Enc: strict non-empty `<ds:KeyName>` match, inline
 /// `<dsig11:DEREncodedKeyValue>`, or fallback `KeysManager::find_ml_kem`.
 #[cfg(feature = "post-quantum")]
 fn encapsulate_ml_kem_for_hmac(
@@ -2845,12 +2938,21 @@ fn encapsulate_ml_kem_for_hmac(
     ek_uri: &str,
 ) -> Result<(Vec<u8>, zeroize::Zeroizing<Vec<u8>>), Error> {
     let variant = bergshamra_crypto::kem::variant_from_uri(ek_uri)?;
+    let public_key = resolve_ml_kem_public_key_for_hmac(ctx, doc, enc_key_id, variant)?;
+    bergshamra_crypto::kem::encapsulate(ek_uri, &public_key)
+}
+
+#[cfg(feature = "post-quantum")]
+fn resolve_ml_kem_public_key_for_hmac(
+    ctx: &DsigContext,
+    doc: &Document<'_>,
+    enc_key_id: NodeId,
+    variant: kryptering::MlKemVariant,
+) -> Result<kryptering::SoftwareKey, Error> {
     let expected_alg =
         kryptering::KeyAlgorithm::PostQuantum(kryptering::PqAlgorithm::MlKem(variant));
 
-    let public_key = if let Some(ki_id) =
-        find_child_element(doc, enc_key_id, ns::DSIG, ns::node::KEY_INFO)
-    {
+    if let Some(ki_id) = find_child_element(doc, enc_key_id, ns::DSIG, ns::node::KEY_INFO) {
         if let Some(key_name_id) = find_child_element(doc, ki_id, ns::DSIG, ns::node::KEY_NAME) {
             let name = doc.text_content_deep(key_name_id);
             let name = name.trim();
@@ -2866,18 +2968,13 @@ fn encapsulate_ml_kem_for_hmac(
                         variant.name()
                     )));
                 }
-                key.software_key()?
-                    .ok_or_else(|| Error::Key("ML-KEM key has no software representation".into()))?
-            } else {
-                let key = ctx.keys_manager.find_ml_kem(variant).ok_or_else(|| {
-                    Error::Key(format!("no {} key for EncryptedKey", variant.name()))
-                })?;
-                key.software_key()?
-                    .ok_or_else(|| Error::Key("ML-KEM key has no software representation".into()))?
+                return key
+                    .software_key()?
+                    .ok_or_else(|| Error::Key("ML-KEM key has no software representation".into()));
             }
-        } else if find_child_element(doc, ki_id, ns::DSIG11, ns::node::DER_ENCODED_KEY_VALUE)
-            .is_some()
-        {
+        }
+
+        if find_child_element(doc, ki_id, ns::DSIG11, ns::node::DER_ENCODED_KEY_VALUE).is_some() {
             let key = bergshamra_keys::keyinfo::extract_key_value(ki_id, doc).ok_or_else(|| {
                 Error::Key(format!(
                     "failed to parse inline DEREncodedKeyValue for {}",
@@ -2891,26 +2988,18 @@ fn encapsulate_ml_kem_for_hmac(
                     variant.name()
                 )));
             }
-            key.software_key()?
-                .ok_or_else(|| Error::Key("ML-KEM key has no software representation".into()))?
-        } else {
-            let key = ctx
-                .keys_manager
-                .find_ml_kem(variant)
-                .ok_or_else(|| Error::Key(format!("no {} key for EncryptedKey", variant.name())))?;
-            key.software_key()?
-                .ok_or_else(|| Error::Key("ML-KEM key has no software representation".into()))?
+            return key
+                .software_key()?
+                .ok_or_else(|| Error::Key("ML-KEM key has no software representation".into()));
         }
-    } else {
-        let key = ctx
-            .keys_manager
-            .find_ml_kem(variant)
-            .ok_or_else(|| Error::Key(format!("no {} key for EncryptedKey", variant.name())))?;
-        key.software_key()?
-            .ok_or_else(|| Error::Key("ML-KEM key has no software representation".into()))?
-    };
+    }
 
-    bergshamra_crypto::kem::encapsulate(ek_uri, &public_key)
+    let key = ctx
+        .keys_manager
+        .find_ml_kem(variant)
+        .ok_or_else(|| Error::Key(format!("no {} key for EncryptedKey", variant.name())))?;
+    key.software_key()?
+        .ok_or_else(|| Error::Key("ML-KEM key has no software representation".into()))
 }
 
 #[cfg(not(feature = "post-quantum"))]
@@ -2932,14 +3021,29 @@ fn format_cipher_value_element_range(
     b64_content: &str,
 ) -> String {
     let raw_tag = &xml[range.start..range.end];
-    let open_tag = extract_open_tag(raw_tag);
+    let (open_slice, needs_gt) = open_tag_parts(raw_tag);
     let prefix = extract_tag_prefix(raw_tag, "CipherValue");
-    let closing_tag = if prefix.is_empty() {
-        "</CipherValue>".to_string()
+    let close_len = if prefix.is_empty() {
+        14
     } else {
-        format!("</{prefix}:CipherValue>")
+        prefix.len() + 15
     };
-    format!("{open_tag}\n          {b64_content}\n        {closing_tag}")
+    let mut out = String::with_capacity(
+        open_slice.len() + usize::from(needs_gt) + 11 + b64_content.len() + 9 + close_len,
+    );
+    out.push_str(open_slice);
+    if needs_gt {
+        out.push('>');
+    }
+    out.push_str("\n          ");
+    out.push_str(b64_content);
+    out.push_str("\n        </");
+    if !prefix.is_empty() {
+        out.push_str(prefix);
+        out.push(':');
+    }
+    out.push_str("CipherValue>");
+    out
 }
 
 /// Find a descendant element by local name (any namespace).

@@ -103,27 +103,56 @@ pub fn encrypt(ctx: &EncContext, template_xml: &str, data: &[u8]) -> Result<Stri
     Ok(result)
 }
 
-/// Format a `<CipherValue>` replacement element containing `content_b64`,
-/// preserving any namespace prefix from the original template tag unless that
-/// tag itself declared the prefix.
-fn format_cipher_value_replacement(cv_xml: &str, content_b64: &str) -> String {
-    let prefix = extract_prefix(cv_xml, "CipherValue");
-    let effective_prefix = if !prefix.is_empty() {
-        let ns_decl = format!("xmlns:{prefix}=");
-        if cv_xml.contains(&ns_decl) {
-            ""
-        } else {
-            prefix
+/// Extract the borrowed opening-tag prefix and whether a closing `>` must be
+/// appended (true for self-closing tags like `<k:CipherValue xmlns:k="..."/>`).
+fn open_tag_parts(raw_xml: &str) -> (&str, bool) {
+    let mut quote: Option<u8> = None;
+    for (i, &b) in raw_xml.as_bytes().iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => {
+                let inner = &raw_xml[..i];
+                return if let Some(before_slash) = inner.strip_suffix('/') {
+                    (before_slash.trim_end(), true)
+                } else {
+                    (&raw_xml[..=i], false)
+                };
+            }
+            None => {}
         }
+    }
+    (raw_xml, false)
+}
+
+/// Format a `<CipherValue>` replacement element containing `content_b64` in a
+/// single pre-sized allocation, preserving the original opening tag (including
+/// any prefix, attributes, and local namespace declarations such as
+/// `xmlns:k="..."` or `xmlns="..."`).
+fn format_cipher_value_replacement(cv_xml: &str, content_b64: &str) -> String {
+    let (open_slice, needs_gt) = open_tag_parts(cv_xml);
+    let prefix = extract_prefix(cv_xml, "CipherValue");
+    let close_len = if prefix.is_empty() {
+        14
     } else {
-        ""
+        prefix.len() + 15
     };
-    let tag = pname(effective_prefix, "CipherValue");
-    let mut w = XmlWriter::new();
-    w.start_element(&tag, &[]);
-    w.text(content_b64);
-    w.end_element(&tag);
-    w.into_string()
+    let mut out = String::with_capacity(
+        open_slice.len() + usize::from(needs_gt) + content_b64.len() + close_len,
+    );
+    out.push_str(open_slice);
+    if needs_gt {
+        out.push('>');
+    }
+    out.push_str(content_b64);
+    out.push_str("</");
+    if !prefix.is_empty() {
+        out.push_str(prefix);
+        out.push(':');
+    }
+    out.push_str("CipherValue>");
+    out
 }
 
 /// Inspect `<EncryptedData><ds:KeyInfo>` for a direct ML-KEM `<EncryptedKey>`.
@@ -140,7 +169,7 @@ fn find_ml_kem_encrypted_key<'a>(
         return Ok(None);
     };
 
-    let mut encrypted_keys = Vec::new();
+    let mut encrypted_key_count: usize = 0;
     let mut ml_kem_ek: Option<(NodeId, &'a str, NodeId)> = None;
 
     for child_id in doc.children(ki_id) {
@@ -152,7 +181,7 @@ fn find_ml_kem_encrypted_key<'a>(
         if child_ns != ns::ENC || child_local != ns::node::ENCRYPTED_KEY {
             continue;
         }
-        encrypted_keys.push(child_id);
+        encrypted_key_count += 1;
 
         let Some(ek_method_id) =
             find_child_element(doc, child_id, ns::ENC, ns::node::ENCRYPTION_METHOD)
@@ -188,7 +217,7 @@ fn find_ml_kem_encrypted_key<'a>(
         }
     }
 
-    if ml_kem_ek.is_some() && encrypted_keys.len() > 1 {
+    if ml_kem_ek.is_some() && encrypted_key_count > 1 {
         return Err(Error::Crypto(
             "multi-recipient encryption with direct ML-KEM EncryptedKey is not supported".into(),
         ));
@@ -532,26 +561,9 @@ fn encrypt_session_key(
         let cv_range = doc.node_range(cipher_value_id).unwrap();
         let cv_xml = &xml[cv_range.start..cv_range.end];
 
-        // Build the replacement
-        // The original is something like <xenc:CipherValue/> or <xenc:CipherValue></xenc:CipherValue>
-        // We need to figure out the prefix used
-        let prefix = extract_prefix(cv_xml, "CipherValue");
-        let effective_prefix = if !prefix.is_empty() {
-            let ns_decl = format!("xmlns:{prefix}=");
-            if cv_xml.contains(&ns_decl) {
-                ""
-            } else {
-                prefix
-            }
-        } else {
-            ""
-        };
-        let tag = pname(effective_prefix, "CipherValue");
-        let mut w = XmlWriter::new();
-        w.start_element(&tag, &[]);
-        w.text(&ek_b64);
-        w.end_element(&tag);
-        let replacement = w.into_string();
+        // Build the replacement preserving the original tag's prefix and
+        // local namespace declarations.
+        let replacement = format_cipher_value_replacement(cv_xml, &ek_b64);
 
         result = result.replacen(cv_xml, &replacement, 1);
     }
@@ -863,12 +875,14 @@ fn pname(prefix: &str, local: &str) -> String {
 
 /// Extract namespace prefix from an element tag like "<xenc:CipherValue...>"
 fn extract_prefix<'a>(xml_fragment: &'a str, local_name: &str) -> &'a str {
-    // Look for <prefix:localName or <localName
     let trimmed = xml_fragment.trim_start_matches('<');
-    if let Some(colon_pos) = trimmed.find(':') {
-        let after_colon = &trimmed[colon_pos + 1..];
-        if after_colon.starts_with(local_name) {
-            return &trimmed[..colon_pos];
+    let name_end = trimmed
+        .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+        .unwrap_or(trimmed.len());
+    let qname = &trimmed[..name_end];
+    if let Some((prefix, local)) = qname.split_once(':') {
+        if local == local_name {
+            return prefix;
         }
     }
     ""

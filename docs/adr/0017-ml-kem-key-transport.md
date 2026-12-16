@@ -60,11 +60,16 @@ symmetric key establishment with wire-level `xmlsec` 1.3.12 interoperability.
 
 4. **XML-DSig HMAC with ML-KEM `<EncryptedKey>`.**
    Support `<ds:KeyInfo><xenc:EncryptedKey>` carrying an ML-KEM-encapsulated
-   32-byte ephemeral HMAC key in both `bergshamra-dsig::sign` and
-   `bergshamra-dsig::verify`, matching `xmlsec` 1.3.12's
-   `enveloping-sha256-hmac-sha256-kt-ml-kem-{512,768,1024}` suite. ML-KEM keys
-   and URIs are strictly rejected if used directly as an XML-DSig
-   `<SignatureMethod>`.
+   32-byte ephemeral HMAC key across both string-based (`sign`,
+   `sign_enveloped_xml`, `build_enveloped_signature_from_digest`) and
+   document-native (`sign_document`, `sign_document_node`,
+   `sign_enveloped_document`, `sign_enveloped_document_with_node`) signing APIs
+   as well as both `bergshamra-dsig::verify` paths, matching `xmlsec` 1.3.12's
+   `enveloping-sha256-hmac-sha256-kt-ml-kem-{512,768,1024}` suite. Encapsulation
+   and `<CipherValue>` population run before the `<Reference>` digest pass so
+   signatures covering `<EncryptedKey>` or `<KeyInfo>` digest the populated
+   ciphertext. ML-KEM keys and URIs are strictly rejected if used directly as an
+   XML-DSig `<SignatureMethod>`.
 
 5. **Provider isolation.**
    The `ml-kem` crate in `bergshamra-keys` is gated exclusively behind the
@@ -81,8 +86,36 @@ symmetric key establishment with wire-level `xmlsec` 1.3.12 interoperability.
   encryption (AES-GCM) is strongly recommended** so tampering is detected via
   AEAD tag verification. Using unauthenticated AES-CBC with ML-KEM exposes
   deployments to padding-oracle differentiation if decryption errors are leaked.
-  For XML-DSig, HMAC verification over `<SignedInfo>` detects any ciphertext
-  tampering cleanly.
+  For XML-DSig, HMAC verification over `<SignedInfo>` detects ciphertext-only
+  corruption cleanly, because implicit rejection yields an unrelated HMAC key,
+  **but it does not authenticate the sender** (see below).
+- **No sender authentication from ML-KEM + HMAC alone:** Anyone possessing the
+  recipient's ML-KEM *public* key can generate a fresh encapsulation
+  `(ciphertext, shared_secret)`, recompute all `<Reference>` digests, and
+  compute a matching HMAC over `<SignedInfo>`. Verifying an ML-KEM
+  `<EncryptedKey>` HMAC signature therefore proves only internal consistency
+  with a recipient-decapsulatable ephemeral key (supporting `xmlsec` 1.3.12
+  interoperability), **not** the identity of the sender. Deployments that
+  require sender authentication or non-repudiation **must** pair this transport
+  with an independent sender-authenticating signature (such as ML-DSA, SLH-DSA,
+  ECDSA, Ed25519, or RSA validated against trusted keys or X.509 trust anchors)
+  or an independently authenticated channel.
+- **Trust-anchor policy and fail-closed XML-DSig verification:**
+  - When a `<ds:KeyInfo>` contains an ML-KEM `<xenc:EncryptedKey>`, any unwrap
+    failure (missing/unknown or mismatched `<ds:KeyName>`, wrong parameter set,
+    missing private key material, truncated/oversized ciphertext, malformed
+    XML/base64, or multiple `<EncryptedKey>` siblings) propagates as an error
+    rather than falling back to another key in `KeysManager`.
+  - Because the derived HMAC key comes from document-supplied encapsulation
+    ciphertext with no sender certificate chain, Bergshamra tracks its
+    inline-derived provenance across both verification paths. When X.509 trust
+    anchors are configured on `DsigContext` (with `trusted_keys_only = false`
+    and `insecure = false`), the derived HMAC key is rejected by default under
+    the same policy as raw inline `<KeyValue>` / `<DEREncodedKeyValue>` keys
+    (ADR-0007) unless the caller explicitly opts in via
+    `allow_raw_inline_keyinfo_with_trust_anchors = true`. Under
+    `trusted_keys_only = true` (`DsigContext::new`), inline `<EncryptedKey>`
+    elements are ignored completely.
 - **Exact ciphertext length validation:** Ciphertexts are checked against the
   exact FIPS 203 length (768, 1088, or 1568 bytes) before decapsulation;
   truncated or oversized ciphertexts fail closed with `Error::Crypto`.

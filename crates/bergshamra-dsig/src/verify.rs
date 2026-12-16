@@ -949,16 +949,19 @@ fn verify_signed_info_and_value(
         } else {
             bergshamra_keys::keyinfo::extract_key_value(effective_ki, doc)
         };
-        extracted_key = if let Some(key) = inline_key {
+        let extracted = if let Some(key) = inline_key {
             source.from_raw_inline_keyinfo = key.x509_chain.is_empty();
             Some(key)
+        } else if let Some(unwrapped) =
+            try_unwrap_encrypted_key(doc, effective_ki, &ctx.keys_manager)?
+        {
+            source.from_inline_derived_key = unwrapped.inline_derived;
+            Some(unwrapped.key)
         } else {
-            try_unwrap_encrypted_key(doc, effective_ki, &ctx.keys_manager).ok()
-        }
-        .or_else(|| {
             try_resolve_retrieval_method(doc, effective_ki, ctx.base_dir.as_deref(), &ctx.url_maps)
-        })
-        .or_else(|| try_resolve_retrieval_method_inline(doc, effective_ki, id_map));
+                .or_else(|| try_resolve_retrieval_method_inline(doc, effective_ki, id_map))
+        };
+        extracted_key = extracted;
         if let Some(ref ek) = extracted_key {
             if !ek.x509_chain.is_empty() {
                 source.from_x509 = true;
@@ -1370,7 +1373,7 @@ fn verify_signature_node(
         } else {
             bergshamra_keys::keyinfo::extract_key_value(effective_ki, doc)
         };
-        extracted_key = if let Some(key) = inline_key {
+        let extracted = if let Some(key) = inline_key {
             // `extract_key_value` accepts both certificate-backed `<X509Data>`
             // and raw inline key material (`<KeyValue>` / `<DEREncodedKeyValue>`).
             // Under an anchored policy we prefer `<X509Data>` first, so a raw
@@ -1378,13 +1381,16 @@ fn verify_signature_node(
             // configured anchors.
             source.from_raw_inline_keyinfo = key.x509_chain.is_empty();
             Some(key)
+        } else if let Some(unwrapped) =
+            try_unwrap_encrypted_key(doc, effective_ki, &ctx.keys_manager)?
+        {
+            source.from_inline_derived_key = unwrapped.inline_derived;
+            Some(unwrapped.key)
         } else {
-            try_unwrap_encrypted_key(doc, effective_ki, &ctx.keys_manager).ok()
-        }
-        .or_else(|| {
             try_resolve_retrieval_method(doc, effective_ki, ctx.base_dir.as_deref(), &ctx.url_maps)
-        })
-        .or_else(|| try_resolve_retrieval_method_inline(doc, effective_ki, id_map));
+                .or_else(|| try_resolve_retrieval_method_inline(doc, effective_ki, id_map))
+        };
+        extracted_key = extracted;
         if let Some(ref ek) = extracted_key {
             if ctx.debug {
                 eprintln!(
@@ -1447,6 +1453,9 @@ struct KeySource {
     from_x509: bool,
     /// Inline `<KeyValue>` / `<DEREncodedKeyValue>` without a certificate.
     from_raw_inline_keyinfo: bool,
+    /// Ephemeral key derived from inline `<EncryptedKey>` encapsulation
+    /// (e.g. ML-KEM) without a certified sender credential.
+    from_inline_derived_key: bool,
     /// Preloaded key from the `KeysManager`.
     from_manager: bool,
 }
@@ -1455,6 +1464,7 @@ impl KeySource {
     const MANAGER: Self = Self {
         from_x509: false,
         from_raw_inline_keyinfo: false,
+        from_inline_derived_key: false,
         from_manager: true,
     };
 }
@@ -1560,12 +1570,15 @@ fn check_signature_value(
         // configured anchors are silently ignored (CVE-class trust bypass).
         let has_trusted_anchors = ctx.keys_manager.has_trusted_certs();
         if has_trusted_anchors
-            && source.from_raw_inline_keyinfo
+            && (source.from_raw_inline_keyinfo || source.from_inline_derived_key)
             && !ctx.allow_raw_inline_keyinfo_with_trust_anchors
         {
-            return Err(Error::Key(
-                "raw inline KeyInfo key is not trusted when trust anchors are configured".into(),
-            ));
+            let msg = if source.from_inline_derived_key {
+                "inline-derived EncryptedKey HMAC key is not trusted when trust anchors are configured"
+            } else {
+                "raw inline KeyInfo key is not trusted when trust anchors are configured"
+            };
+            return Err(Error::Key(msg.into()));
         }
 
         let needs_x509_validation = (ctx.enabled_key_data_x509 && source.from_x509)
@@ -4261,127 +4274,215 @@ fn apply_xpointer_transform<'a>(
     }
 }
 
+/// Result of unwrapping an `<EncryptedKey>` inside `<ds:KeyInfo>`.
+struct UnwrappedEncryptedKey {
+    /// The recovered symmetric signing key.
+    key: bergshamra_keys::Key,
+    /// True when the key was derived from an inline public-key encapsulation
+    /// (ML-KEM) rather than unwrapped with a pre-shared symmetric KEK. Anyone
+    /// with the recipient's public key can craft a fresh encapsulation and
+    /// matching HMAC without a trusted sender credential.
+    inline_derived: bool,
+}
+
 /// Try to unwrap an `<EncryptedKey>` inside `<KeyInfo>` to recover a session key.
 ///
 /// This handles the case where a symmetric signing key (e.g. HMAC) is encrypted
-/// using AES Key Wrap, 3DES Key Wrap, or RSA key transport.
+/// using AES Key Wrap, 3DES Key Wrap, RSA key transport, or ML-KEM key
+/// encapsulation.
+///
+/// Returns `Ok(None)` when no `<EncryptedKey>` child is present (or when a
+/// non-ML-KEM `<EncryptedKey>` fails to unwrap, preserving legacy fallback).
+/// When an ML-KEM `<EncryptedKey>` is present, all failures propagate as `Err`
+/// so verification remains fail-closed and never falls back to another manager
+/// key.
 fn try_unwrap_encrypted_key(
     doc: &Document<'_>,
     key_info_node: NodeId,
     manager: &bergshamra_keys::KeysManager,
-) -> Result<bergshamra_keys::Key, Error> {
-    // Find <EncryptedKey> child
-    let enc_key_node = doc
-        .children(key_info_node)
-        .into_iter()
-        .find(|&id| {
-            doc.element(id).is_some_and(|e| {
-                e.name.local_name.as_ref() == ns::node::ENCRYPTED_KEY
-                    && e.name.namespace_uri.as_deref().unwrap_or("") == ns::ENC
-            })
-        })
-        .ok_or_else(|| Error::Key("no EncryptedKey found".into()))?;
+) -> Result<Option<UnwrappedEncryptedKey>, Error> {
+    // Single-pass, zero-allocation scan over direct <EncryptedKey> children.
+    let mut first_ek: Option<NodeId> = None;
+    let mut ek_count: usize = 0;
+    let mut ml_kem_node: Option<(NodeId, &str)> = None;
 
-    // Read EncryptionMethod
-    let enc_method = find_child_element(doc, enc_key_node, ns::ENC, ns::node::ENCRYPTION_METHOD)
-        .ok_or_else(|| Error::MissingElement("EncryptionMethod on EncryptedKey".into()))?;
-    let enc_uri = doc
-        .element(enc_method)
-        .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
-        .ok_or_else(|| {
-            Error::MissingAttribute("Algorithm on EncryptedKey EncryptionMethod".into())
-        })?;
+    for id in doc.children(key_info_node) {
+        let Some(e) = doc.element(id) else {
+            continue;
+        };
+        if e.name.local_name.as_ref() != ns::node::ENCRYPTED_KEY
+            || e.name.namespace_uri.as_deref().unwrap_or("") != ns::ENC
+        {
+            continue;
+        }
+        if first_ek.is_none() {
+            first_ek = Some(id);
+        }
+        ek_count += 1;
 
-    // Read CipherData/CipherValue
-    let cipher_data = find_child_element(doc, enc_key_node, ns::ENC, ns::node::CIPHER_DATA)
-        .ok_or_else(|| Error::MissingElement("CipherData on EncryptedKey".into()))?;
-    let cipher_value = find_child_element(doc, cipher_data, ns::ENC, ns::node::CIPHER_VALUE)
-        .ok_or_else(|| Error::MissingElement("CipherValue on EncryptedKey".into()))?;
-    let b64_text = element_text(doc, cipher_value).unwrap_or("").trim();
-    let clean: String = b64_text.chars().filter(|c| !c.is_whitespace()).collect();
-    use base64::Engine;
-    let engine = base64::engine::general_purpose::STANDARD;
-    let cipher_bytes = engine
-        .decode(&clean)
-        .map_err(|e| Error::Base64(format!("EncryptedKey CipherValue: {e}")))?;
-
-    // Resolve the KEK from EncryptedKey's own KeyInfo
-    let ek_key_info = find_child_element(doc, enc_key_node, ns::DSIG, ns::node::KEY_INFO);
-
-    let session_key_bytes: zeroize::Zeroizing<Vec<u8>> = match enc_uri {
-        algorithm::KW_AES128 | algorithm::KW_AES192 | algorithm::KW_AES256 => {
-            let kw = bergshamra_crypto::keywrap::from_uri(enc_uri)?;
-            let expected_kek_size = match enc_uri {
-                algorithm::KW_AES128 => 16,
-                algorithm::KW_AES192 => 24,
-                algorithm::KW_AES256 => 32,
-                _ => 0,
-            };
-            // Try KeyName from EncryptedKey's KeyInfo
-            let kek = resolve_kek_from_key_info(doc, ek_key_info, manager)?;
-            let kek_bytes = kek
-                .symmetric_key_bytes()
-                .ok_or_else(|| Error::Key("KEK has no symmetric key bytes".into()))?;
-            // Validate size if possible
-            let unwrapped = if expected_kek_size > 0 && kek_bytes.len() != expected_kek_size {
-                // Try to find one with the right size
-                if let Some(sized_key) = manager.find_aes_by_size(expected_kek_size) {
-                    let sized_bytes = sized_key
-                        .symmetric_key_bytes()
-                        .ok_or_else(|| Error::Key("AES key has no bytes".into()))?;
-                    kw.unwrap(sized_bytes, &cipher_bytes)?
-                } else {
-                    kw.unwrap(kek_bytes, &cipher_bytes)?
+        if let Some(enc_method) = find_child_element(doc, id, ns::ENC, ns::node::ENCRYPTION_METHOD)
+        {
+            if let Some(uri) = doc
+                .element(enc_method)
+                .and_then(|em| em.get_attribute(ns::attr::ALGORITHM))
+            {
+                if bergshamra_crypto::kem::is_ml_kem_uri(uri) {
+                    if ml_kem_node.is_some() {
+                        return Err(Error::Crypto(
+                            "multi-recipient verification with direct ML-KEM EncryptedKey is not supported"
+                                .into(),
+                        ));
+                    }
+                    ml_kem_node = Some((id, uri));
                 }
-            } else {
-                kw.unwrap(kek_bytes, &cipher_bytes)?
-            };
-            zeroize::Zeroizing::new(unwrapped)
-        }
-        algorithm::KW_TRIPLEDES => {
-            let kw = bergshamra_crypto::keywrap::from_uri(enc_uri)?;
-            let kek = resolve_kek_from_key_info(doc, ek_key_info, manager)?;
-            let kek_bytes = kek
-                .symmetric_key_bytes()
-                .ok_or_else(|| Error::Key("no symmetric key for 3DES key unwrap".into()))?;
-            zeroize::Zeroizing::new(kw.unwrap(kek_bytes, &cipher_bytes)?)
-        }
-        algorithm::RSA_PKCS1 | algorithm::RSA_OAEP | algorithm::RSA_OAEP_ENC11 => {
-            let oaep_params = read_oaep_params(doc, enc_method);
-            let transport =
-                bergshamra_crypto::keytransport::from_uri_with_params(enc_uri, oaep_params)?;
-            let rsa_key = manager
-                .find_rsa_private()
-                .or_else(|| manager.find_rsa())
-                .ok_or_else(|| Error::Key("no RSA key for EncryptedKey decryption".into()))?;
-            let private_key = rsa_key
-                .software_key()?
-                .ok_or_else(|| Error::Key("RSA key has no software representation".into()))?;
-            if !private_key.has_private_key() {
-                return Err(Error::Key(
-                    "RSA private key required for key transport".into(),
-                ));
             }
-            zeroize::Zeroizing::new(transport.decrypt(&private_key, &cipher_bytes)?)
         }
-        algorithm::ML_KEM_512 | algorithm::ML_KEM_768 | algorithm::ML_KEM_1024 => {
-            decapsulate_ml_kem_for_hmac(doc, ek_key_info, manager, enc_uri, &cipher_bytes)?
-        }
-        _ => {
-            return Err(Error::UnsupportedAlgorithm(format!(
-                "EncryptedKey method: {enc_uri}"
-            )))
-        }
+    }
+
+    let Some(first_ek) = first_ek else {
+        return Ok(None);
     };
 
-    // Create an HMAC key from the unwrapped session key
-    Ok(bergshamra_keys::Key::new(
-        bergshamra_keys::key::KeyData::from_symmetric_bytes(
-            kryptering::KeyAlgorithm::Hmac,
-            &session_key_bytes,
-        )?,
-        bergshamra_keys::key::KeyUsage::Any,
-    ))
+    if let Some((enc_key_node, enc_uri)) = ml_kem_node {
+        if ek_count > 1 {
+            return Err(Error::Crypto(
+                "multi-recipient verification with direct ML-KEM EncryptedKey is not supported"
+                    .into(),
+            ));
+        }
+        // ML-KEM path: every failure propagates (fail-closed, no manager fallback).
+        let cipher_data = find_child_element(doc, enc_key_node, ns::ENC, ns::node::CIPHER_DATA)
+            .ok_or_else(|| Error::MissingElement("CipherData on EncryptedKey".into()))?;
+        let cipher_value = find_child_element(doc, cipher_data, ns::ENC, ns::node::CIPHER_VALUE)
+            .ok_or_else(|| Error::MissingElement("CipherValue on EncryptedKey".into()))?;
+        let b64_text = element_text(doc, cipher_value).unwrap_or("").trim();
+        let clean: std::borrow::Cow<'_, str> = if b64_text.bytes().any(|b| b.is_ascii_whitespace())
+        {
+            std::borrow::Cow::Owned(b64_text.chars().filter(|c| !c.is_whitespace()).collect())
+        } else {
+            std::borrow::Cow::Borrowed(b64_text)
+        };
+        use base64::Engine;
+        let cipher_bytes = base64::engine::general_purpose::STANDARD
+            .decode(clean.as_ref())
+            .map_err(|e| Error::Base64(format!("EncryptedKey CipherValue: {e}")))?;
+        let ek_key_info = find_child_element(doc, enc_key_node, ns::DSIG, ns::node::KEY_INFO);
+        let session_key_bytes =
+            decapsulate_ml_kem_for_hmac(doc, ek_key_info, manager, enc_uri, &cipher_bytes)?;
+        let key = bergshamra_keys::Key::new(
+            bergshamra_keys::key::KeyData::from_symmetric_bytes(
+                kryptering::KeyAlgorithm::Hmac,
+                &session_key_bytes,
+            )?,
+            bergshamra_keys::key::KeyUsage::Any,
+        );
+        return Ok(Some(UnwrappedEncryptedKey {
+            key,
+            inline_derived: true,
+        }));
+    }
+
+    // Legacy non-ML-KEM <EncryptedKey> unwrap (AES-KW, 3DES-KW, RSA).
+    // Preserve prior fallback behavior if unwrapping does not succeed.
+    let enc_key_node = first_ek;
+    let unwrap_legacy = || -> Result<bergshamra_keys::Key, Error> {
+        let enc_method =
+            find_child_element(doc, enc_key_node, ns::ENC, ns::node::ENCRYPTION_METHOD)
+                .ok_or_else(|| Error::MissingElement("EncryptionMethod on EncryptedKey".into()))?;
+        let enc_uri = doc
+            .element(enc_method)
+            .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
+            .ok_or_else(|| {
+                Error::MissingAttribute("Algorithm on EncryptedKey EncryptionMethod".into())
+            })?;
+
+        let cipher_data = find_child_element(doc, enc_key_node, ns::ENC, ns::node::CIPHER_DATA)
+            .ok_or_else(|| Error::MissingElement("CipherData on EncryptedKey".into()))?;
+        let cipher_value = find_child_element(doc, cipher_data, ns::ENC, ns::node::CIPHER_VALUE)
+            .ok_or_else(|| Error::MissingElement("CipherValue on EncryptedKey".into()))?;
+        let b64_text = element_text(doc, cipher_value).unwrap_or("").trim();
+        let clean: String = b64_text.chars().filter(|c| !c.is_whitespace()).collect();
+        use base64::Engine;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let cipher_bytes = engine
+            .decode(&clean)
+            .map_err(|e| Error::Base64(format!("EncryptedKey CipherValue: {e}")))?;
+
+        let ek_key_info = find_child_element(doc, enc_key_node, ns::DSIG, ns::node::KEY_INFO);
+
+        let session_key_bytes: zeroize::Zeroizing<Vec<u8>> = match enc_uri {
+            algorithm::KW_AES128 | algorithm::KW_AES192 | algorithm::KW_AES256 => {
+                let kw = bergshamra_crypto::keywrap::from_uri(enc_uri)?;
+                let expected_kek_size = match enc_uri {
+                    algorithm::KW_AES128 => 16,
+                    algorithm::KW_AES192 => 24,
+                    algorithm::KW_AES256 => 32,
+                    _ => 0,
+                };
+                let kek = resolve_kek_from_key_info(doc, ek_key_info, manager)?;
+                let kek_bytes = kek
+                    .symmetric_key_bytes()
+                    .ok_or_else(|| Error::Key("KEK has no symmetric key bytes".into()))?;
+                let unwrapped = if expected_kek_size > 0 && kek_bytes.len() != expected_kek_size {
+                    if let Some(sized_key) = manager.find_aes_by_size(expected_kek_size) {
+                        let sized_bytes = sized_key
+                            .symmetric_key_bytes()
+                            .ok_or_else(|| Error::Key("AES key has no bytes".into()))?;
+                        kw.unwrap(sized_bytes, &cipher_bytes)?
+                    } else {
+                        kw.unwrap(kek_bytes, &cipher_bytes)?
+                    }
+                } else {
+                    kw.unwrap(kek_bytes, &cipher_bytes)?
+                };
+                zeroize::Zeroizing::new(unwrapped)
+            }
+            algorithm::KW_TRIPLEDES => {
+                let kw = bergshamra_crypto::keywrap::from_uri(enc_uri)?;
+                let kek = resolve_kek_from_key_info(doc, ek_key_info, manager)?;
+                let kek_bytes = kek
+                    .symmetric_key_bytes()
+                    .ok_or_else(|| Error::Key("no symmetric key for 3DES key unwrap".into()))?;
+                zeroize::Zeroizing::new(kw.unwrap(kek_bytes, &cipher_bytes)?)
+            }
+            algorithm::RSA_PKCS1 | algorithm::RSA_OAEP | algorithm::RSA_OAEP_ENC11 => {
+                let oaep_params = read_oaep_params(doc, enc_method);
+                let transport =
+                    bergshamra_crypto::keytransport::from_uri_with_params(enc_uri, oaep_params)?;
+                let rsa_key = manager
+                    .find_rsa_private()
+                    .or_else(|| manager.find_rsa())
+                    .ok_or_else(|| Error::Key("no RSA key for EncryptedKey decryption".into()))?;
+                let private_key = rsa_key
+                    .software_key()?
+                    .ok_or_else(|| Error::Key("RSA key has no software representation".into()))?;
+                if !private_key.has_private_key() {
+                    return Err(Error::Key(
+                        "RSA private key required for key transport".into(),
+                    ));
+                }
+                zeroize::Zeroizing::new(transport.decrypt(&private_key, &cipher_bytes)?)
+            }
+            _ => {
+                return Err(Error::UnsupportedAlgorithm(format!(
+                    "EncryptedKey method: {enc_uri}"
+                )))
+            }
+        };
+
+        Ok(bergshamra_keys::Key::new(
+            bergshamra_keys::key::KeyData::from_symmetric_bytes(
+                kryptering::KeyAlgorithm::Hmac,
+                &session_key_bytes,
+            )?,
+            bergshamra_keys::key::KeyUsage::Any,
+        ))
+    };
+
+    Ok(unwrap_legacy().ok().map(|key| UnwrappedEncryptedKey {
+        key,
+        inline_derived: false,
+    }))
 }
 
 /// Decapsulate an ML-KEM `<EncryptedKey>` inside `<ds:KeyInfo>` to recover the

@@ -544,3 +544,65 @@ fn ml_kem_negative_multi_recipient_template_fails_closed() {
         "mixed ML-KEM + AES-KW multi-recipient template must fail closed"
     );
 }
+
+/// Regression test: in a prefixed template without a default namespace, a
+/// `<CipherValue>` with a locally declared namespace (such as
+/// `<k:CipherValue xmlns:k="http://www.w3.org/2001/04/xmlenc#"/>` or
+/// `<CipherValue xmlns="http://www.w3.org/2001/04/xmlenc#"/>`) MUST preserve
+/// its namespace declaration so decryption can locate it in the XML-Enc
+/// namespace.
+#[test]
+fn ml_kem_preserves_local_namespace_declaration_on_cipher_value() {
+    let priv_key = loader::generate_ml_kem_key(MlKemVariant::MlKem768)
+        .expect("generate ML-KEM-768")
+        .with_name("prefixed-recipient");
+    let pub_key = public_only_from(&priv_key).with_name("prefixed-recipient");
+
+    let mut enc_mgr = KeysManager::new();
+    enc_mgr.add_key(pub_key);
+    let enc_ctx = EncContext::new(enc_mgr);
+
+    let mut dec_mgr = KeysManager::new();
+    dec_mgr.add_key(priv_key);
+    let dec_ctx = EncContext::new(dec_mgr);
+
+    let tmpl = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<xenc:EncryptedData Id="ED" Type="http://www.w3.org/2001/04/xmlenc#Content" xmlns:xenc="http://www.w3.org/2001/04/xmlenc#" xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+  <xenc:EncryptionMethod Algorithm="{data_alg}"/>
+  <ds:KeyInfo>
+    <xenc:EncryptedKey Id="EK">
+      <xenc:EncryptionMethod Algorithm="{kem_alg}"/>
+      <ds:KeyInfo><ds:KeyName>prefixed-recipient</ds:KeyName></ds:KeyInfo>
+      <xenc:CipherData>
+        <k:CipherValue xmlns:k="http://www.w3.org/2001/04/xmlenc#"/>
+      </xenc:CipherData>
+    </xenc:EncryptedKey>
+  </ds:KeyInfo>
+  <xenc:CipherData>
+    <CipherValue xmlns="http://www.w3.org/2001/04/xmlenc#"/>
+  </xenc:CipherData>
+</xenc:EncryptedData>"#,
+        data_alg = algorithm::AES256_GCM,
+        kem_alg = algorithm::ML_KEM_768,
+    );
+
+    let plaintext = "prefixed template with locally-declared CipherValue namespaces";
+    let encrypted =
+        encrypt::encrypt(&enc_ctx, &tmpl, plaintext.as_bytes()).expect("encrypt prefixed template");
+    assert!(
+        encrypted.contains(r#"<k:CipherValue xmlns:k="http://www.w3.org/2001/04/xmlenc#">"#),
+        "expected preserved local k:CipherValue namespace declaration, got:\n{encrypted}"
+    );
+    assert!(
+        encrypted.contains("</k:CipherValue>"),
+        "expected matching </k:CipherValue>, got:\n{encrypted}"
+    );
+    assert!(
+        encrypted.contains(r#"<CipherValue xmlns="http://www.w3.org/2001/04/xmlenc#">"#),
+        "expected preserved local default namespace declaration, got:\n{encrypted}"
+    );
+
+    let decrypted = decrypt::decrypt(&dec_ctx, &encrypted).expect("decrypt prefixed template");
+    assert_eq!(decrypted, plaintext);
+}

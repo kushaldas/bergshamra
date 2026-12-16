@@ -344,13 +344,19 @@ before invoking PBKDF2. `EncContext::new()` uses
 `EncContext::with_max_pbkdf2_iterations()` when a deployment needs a lower or
 higher CPU budget. A value of `0` rejects XML Encryption PBKDF2 usage.
 
-### ML-KEM implicit rejection and authenticated encryption
+### ML-KEM implicit rejection, authenticated encryption, and sender authentication
 
 ML-KEM (FIPS 203 §7.3) uses implicit rejection: decapsulating a well-sized
 tampered ciphertext yields a pseudorandom secret rather than an error. Pair
 ML-KEM `<xenc:EncryptedKey>` transport with an authenticated content cipher
 (AES-128/192/256-GCM) rather than unauthenticated AES-CBC, and note that
-multi-recipient direct ML-KEM templates fail closed. See
+multi-recipient direct ML-KEM templates fail closed. For XML-DSig HMAC with
+ML-KEM `<xenc:EncryptedKey>`, anyone holding the recipient's ML-KEM public key
+can create a fresh encapsulation and valid HMAC; verification detects
+ciphertext-only corruption but **does not authenticate the sender**. Use an
+independent sender-authenticating signature when origin authentication is
+required; Bergshamra rejects inline-derived ML-KEM HMAC keys when X.509 trust
+anchors are configured unless explicitly opted in. See
 [docs/adr/0017-ml-kem-key-transport.md](docs/adr/0017-ml-kem-key-transport.md)
 for the full design and security analysis.
 
