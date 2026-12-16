@@ -37,10 +37,20 @@ pub use bergshamra_dsig::{DsigContext, VerifiedKeyInfo, VerifiedReference, Verif
 pub use bergshamra_enc::EncContext;
 /// Key types and the in-memory key manager.
 pub use bergshamra_keys::{Key, KeyData, KeyUsage, KeysManager};
-/// Compile-time provider metadata, capabilities, and explicit initialization.
+/// PKCS#11 HSM provider, bounded session pool (`Pkcs11SessionPool`), pooled
+/// signer (`PooledPkcs11Signer`), and single-session operation types.
+///
+/// See `docs/adr/0018-pkcs11-session-pool-hsm-signing.md` for concurrency,
+/// failover, and performance guidance when pairing `Pkcs11SessionPool` with
+/// [`DsigContext`].
+#[cfg(all(feature = "pkcs11", not(target_arch = "wasm32")))]
+pub use kryptering::pkcs11;
+/// Compile-time provider metadata, capabilities, explicit initialization, and
+/// HSM/software signing trait surface.
 pub use kryptering::{
     backend_info, capabilities, initialize_backend, supports, BackendId, BackendInfo, Capability,
-    FipsStatus, Operation, SoftwareKey, TlsBackendId,
+    EcCurve, FipsStatus, HashAlgorithm, Operation, SignatureAlgorithm, Signer, SoftwareKey,
+    TlsBackendId, Verifier,
 };
 
 /// Sign an XML signature template.
