@@ -890,13 +890,33 @@ fn parse_asn1_integer(data: &[u8]) -> Result<(Vec<u8>, &[u8]), Error> {
 
 // ── Post-quantum key loading helpers ─────────────────────────────────
 
+/// Decodes the two OCTET STRINGs in OpenSSL's ML-KEM `both` form.
+/// The DER readers require complete consumption both inside and after the
+/// sequence. Seed-only keys use the separate context-specific `[0]` encoding.
+#[cfg(all(feature = "post-quantum", feature = "rustcrypto"))]
+fn decode_ml_kem_both(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    use pkcs8::der::{
+        asn1::{AnyRef, OctetStringRef},
+        Decode, Reader,
+    };
+
+    AnyRef::from_der(bytes)
+        .ok()?
+        .sequence(|reader| {
+            let seed: &OctetStringRef = reader.decode()?;
+            let expanded: &OctetStringRef = reader.decode()?;
+            Ok::<_, pkcs8::der::Error>((seed.as_bytes(), expanded.as_bytes()))
+        })
+        .ok()
+}
+
 /// Try to load a post-quantum private key (ML-DSA, ML-KEM, or SLH-DSA) from PKCS#8 DER bytes.
 ///
 /// Supports both the LAMPS / RustCrypto seed-only `[0]` CHOICE form (via each
 /// crate's `DecodePrivateKey::from_pkcs8_der`) and the OpenSSL `both` form
 /// wrapping `SEQUENCE { OCTET STRING(seed/key), [OCTET STRING(expanded)] }`.
-/// For ML-KEM, the 64-byte FIPS 203 seed (`d || z`) is extracted and validated
-/// before deriving the SPKI encapsulation key.
+/// For ML-KEM, the expanded key in the OpenSSL form must match the key
+/// derived from the 64-byte FIPS 203 seed (`d || z`).
 #[cfg(all(feature = "post-quantum", feature = "rustcrypto"))]
 pub fn try_load_pq_private_key(der: &[u8]) -> Option<Key> {
     use bergshamra_crypto::sign::PqAlgorithm;
@@ -973,13 +993,54 @@ pub fn try_load_pq_private_key(der: &[u8]) -> Option<Key> {
     let oid = pki.algorithm.oid;
     let pk_bytes = pki.private_key.as_bytes();
 
-    // Extract the first OCTET STRING from SEQUENCE { OCTET STRING, ... }
-    let inner_bytes = extract_first_octet_string(pk_bytes)?;
+    use const_oid_pq::db::{fips203, fips204, fips205};
 
-    // ML-DSA: seed is always 32 bytes; ML-KEM: seed is always 64 bytes
-    use const_oid_pq::db::fips203;
-    use const_oid_pq::db::fips204;
-    use const_oid_pq::db::fips205;
+    macro_rules! try_ml_kem_from_seed {
+        ($oid_const:expr, $paramset:ty, $algo:expr) => {
+            if oid == $oid_const {
+                use subtle::ConstantTimeEq;
+                let (seed_bytes, expanded) = decode_ml_kem_both(pk_bytes)?;
+                let seed = ml_kem::Seed::try_from(seed_bytes).ok()?;
+                let dk = ml_kem::DecapsulationKey::<$paramset>::from_seed(seed);
+                // Only serialize the legacy representation to validate it.
+                // Compare exact bytes, including the private rejection seed.
+                #[allow(deprecated)]
+                let expected =
+                    zeroize::Zeroizing::new(ml_kem::ExpandedKeyEncoding::to_expanded_bytes(&dk));
+                if !bool::from(expected.as_slice().ct_eq(expanded)) {
+                    return None;
+                }
+                let public = dk.encapsulation_key().to_public_key_der().ok()?;
+                return Some(Key::new(
+                    KeyData::PostQuantum {
+                        algorithm: $algo,
+                        private_der: Some(seed_bytes.to_vec()),
+                        public_der: public.to_vec(),
+                    },
+                    KeyUsage::Any,
+                ));
+            }
+        };
+    }
+
+    try_ml_kem_from_seed!(
+        fips203::ID_ALG_ML_KEM_512,
+        ml_kem::MlKem512,
+        PqAlgorithm::MlKem512
+    );
+    try_ml_kem_from_seed!(
+        fips203::ID_ALG_ML_KEM_768,
+        ml_kem::MlKem768,
+        PqAlgorithm::MlKem768
+    );
+    try_ml_kem_from_seed!(
+        fips203::ID_ALG_ML_KEM_1024,
+        ml_kem::MlKem1024,
+        PqAlgorithm::MlKem1024
+    );
+
+    // The remaining ML-DSA and SLH-DSA loaders use the first OCTET STRING.
+    let inner_bytes = extract_first_octet_string(pk_bytes)?;
 
     macro_rules! try_ml_dsa_from_seed {
         ($oid_const:expr, $paramset:ty, $algo:expr) => {
@@ -1032,51 +1093,9 @@ pub fn try_load_pq_private_key(der: &[u8]) -> Option<Key> {
         };
     }
 
-    macro_rules! try_ml_kem_from_seed {
-        ($oid_const:expr, $paramset:ty, $algo:expr) => {
-            if oid == $oid_const {
-                if inner_bytes.len() == 64 {
-                    let seed =
-                        ml_kem::Seed::try_from(inner_bytes).expect("seed length already checked");
-                    let dk = ml_kem::DecapsulationKey::<$paramset>::from_seed(seed);
-                    let ek = dk.encapsulation_key();
-                    if let Ok(pub_doc) = ek.to_public_key_der() {
-                        // Store the 64-byte FIPS 203 seed; kryptering::SoftwareDecapsulator
-                        // accepts raw 64-byte seeds directly and zeroizes them on drop.
-                        return Some(Key::new(
-                            KeyData::PostQuantum {
-                                algorithm: $algo,
-                                private_der: Some(inner_bytes.to_vec()),
-                                public_der: pub_doc.to_vec(),
-                            },
-                            KeyUsage::Any,
-                        ));
-                    }
-                }
-                return None;
-            }
-        };
-    }
-
     try_ml_dsa_from_seed!(fips204::ID_ML_DSA_44, ml_dsa::MlDsa44, PqAlgorithm::MlDsa44);
     try_ml_dsa_from_seed!(fips204::ID_ML_DSA_65, ml_dsa::MlDsa65, PqAlgorithm::MlDsa65);
     try_ml_dsa_from_seed!(fips204::ID_ML_DSA_87, ml_dsa::MlDsa87, PqAlgorithm::MlDsa87);
-
-    try_ml_kem_from_seed!(
-        fips203::ID_ALG_ML_KEM_512,
-        ml_kem::MlKem512,
-        PqAlgorithm::MlKem512
-    );
-    try_ml_kem_from_seed!(
-        fips203::ID_ALG_ML_KEM_768,
-        ml_kem::MlKem768,
-        PqAlgorithm::MlKem768
-    );
-    try_ml_kem_from_seed!(
-        fips203::ID_ALG_ML_KEM_1024,
-        ml_kem::MlKem1024,
-        PqAlgorithm::MlKem1024
-    );
 
     try_slh_dsa_from_raw!(
         fips205::ID_SLH_DSA_SHA_2_128_F,
@@ -1870,6 +1889,41 @@ mod tests {
         // Truncated ASN.1 length inside SEQUENCE must not panic
         assert!(extract_first_octet_string(&[0x30, 0x10, 0x04, 0x40, 0x01]).is_none());
         assert!(extract_first_octet_string(&[0x30, 0x04, 0x04, 0x40, 0x01, 0x02]).is_none());
+    }
+
+    /// The OpenSSL "both" form must contain exactly the seed and its matching
+    /// expanded key. Keep the outer PKCS#8 valid to exercise the inner decoder.
+    #[cfg(feature = "post-quantum")]
+    #[test]
+    fn test_ml_kem_openssl_requires_complete_consistent_key() {
+        use pkcs8::der::{asn1::OctetStringRef, Decode, Encode};
+
+        let der = include_bytes!("../../../test-data/keys/ml-kem/ml-kem-768-key.der");
+        let pki = pkcs8::PrivateKeyInfoRef::from_der(der).expect("OpenSSL fixture");
+        let check_rejected = |inner: &[u8]| {
+            let key = pkcs8::PrivateKeyInfoRef::new(
+                pki.algorithm,
+                OctetStringRef::new(inner).expect("inner key"),
+            );
+            let malformed = key.to_der().expect("encode PKCS#8");
+            assert!(try_load_pq_private_key(&malformed).is_none());
+        };
+
+        let mut inner = pki.private_key.as_bytes().to_vec();
+        let last = inner.last_mut().expect("expanded key");
+        *last ^= 1;
+        check_rejected(&inner);
+        *inner.last_mut().expect("expanded key") ^= 1;
+        inner.extend_from_slice(&[0x05, 0x00]);
+        check_rejected(&inner);
+
+        // A 64-byte seed followed by a missing, truncated, or short expanded key.
+        for suffix in [&[][..], &[0x04, 0x02, 0x01], &[0x04, 0x01, 0x00]] {
+            let mut inner = vec![0x30, 66 + suffix.len() as u8, 0x04, 64];
+            inner.extend_from_slice(&[0x42; 64]);
+            inner.extend_from_slice(suffix);
+            check_rejected(&inner);
+        }
     }
 
     #[cfg(feature = "post-quantum")]

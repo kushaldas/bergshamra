@@ -515,7 +515,7 @@ fn ml_kem_hmac_document_native_and_enveloped_signing_apis() {
 
     // 2. sign_enveloped_document & sign_enveloped_document_with_node
     let key_info_xml = format!(
-        r#"<ds:KeyInfo><enc:EncryptedKey Id="EK" xmlns:enc="http://www.w3.org/2001/04/xmlenc#"><enc:EncryptionMethod Algorithm="{kem_uri}"/><ds:KeyInfo><ds:KeyName>doc-recipient</ds:KeyName></ds:KeyInfo><enc:CipherData><enc:CipherValue/></enc:CipherData></enc:EncryptedKey></ds:KeyInfo>"#,
+        r#"<ds:KeyInfo><enc:EncryptedKey Id='EK' xmlns:enc="http://www.w3.org/2001/04/xmlenc#"><enc:EncryptionMethod Algorithm="{kem_uri}"/><ds:KeyInfo><ds:KeyName>doc-recipient</ds:KeyName></ds:KeyInfo><enc:CipherData><enc:CipherValue/></enc:CipherData></enc:EncryptedKey></ds:KeyInfo>"#,
         kem_uri = algorithm::ML_KEM_768,
     );
     let opts = sign::EnvelopedSignatureOptions {
@@ -557,9 +557,19 @@ fn ml_kem_hmac_document_native_and_enveloped_signing_apis() {
         "sign_enveloped_document_with_node output must verify"
     );
 
-    // 3. sign_enveloped_xml
-    let env_xml =
-        sign::sign_enveloped_xml(&sign_ctx, payload, opts).expect("sign_enveloped_xml with ML-KEM");
+    // The streaming builder serializes the signature fragment, normalizing
+    // attribute quotes. The DOM fallback splices into the original template.
+    let env_xml = sign::sign_enveloped_xml(&sign_ctx, payload, opts.clone())
+        .expect("sign_enveloped_xml with ML-KEM");
+    assert!(
+        env_xml.contains(r#"Id="EK""#),
+        "expected streaming signature builder"
+    );
+    let duplicate = payload.replace("<Body>", r#"<Body Id="EK">"#);
+    assert!(matches!(
+        sign::sign_enveloped_xml(&sign_ctx, &duplicate, opts),
+        Err(Error::XmlStructure(msg)) if msg.contains("duplicate ID")
+    ));
     assert!(
         matches!(
             verify::verify(&verify_ctx, &env_xml).expect("verify sign_enveloped_xml"),
@@ -753,5 +763,147 @@ fn ml_kem_hmac_preserves_local_namespace_on_cipher_value() {
     assert!(matches!(
         verify::verify(&DsigContext::new_permissive(verify_mgr), &signed).expect("verify"),
         VerifyResult::Valid { .. }
+    ));
+}
+
+/// Returns a named recipient that can sign and verify the same test template.
+fn ml_kem_recipient_context() -> DsigContext {
+    let mut keys = KeysManager::new();
+    keys.add_key(
+        loader::generate_ml_kem_key(MlKemVariant::MlKem768)
+            .expect("generate ML-KEM-768")
+            .with_name("recipient"),
+    );
+    DsigContext::new_permissive(keys)
+}
+
+/// A split name must match in full, even if the first text node is blank.
+#[test]
+fn ml_kem_hmac_matches_complete_key_name() {
+    let ctx = ml_kem_recipient_context();
+    let template = build_hmac_ml_kem_template(
+        algorithm::ML_KEM_768,
+        "<KeyInfo><KeyName>recipient</KeyName></KeyInfo>",
+    );
+    let signed = sign::sign(&ctx, &template).expect("sign");
+    for name in [" <!--split-->unknown", "recipient<![CDATA[-other]]>"] {
+        let xml = signed.replace(">recipient<", &format!(">{name}<"));
+        let doc = uppsala::parse(&xml).expect("parse split name");
+        assert!(matches!(
+            verify::verify(&ctx, &xml),
+            Err(Error::KeyNotFound(_))
+        ));
+        assert!(matches!(
+            verify::verify_document(&ctx, &doc),
+            Err(Error::KeyNotFound(_))
+        ));
+    }
+    let split = signed.replace(">recipient<", ">reci<!--split--><![CDATA[pient]]><");
+    assert!(verify::verify(&ctx, &split).expect("split name").is_valid());
+}
+
+/// Comments and CDATA may split the base64 data but cannot hide a suffix.
+#[test]
+fn ml_kem_hmac_decodes_complete_cipher_value() {
+    let ctx = ml_kem_recipient_context();
+    let template = build_hmac_ml_kem_template(algorithm::ML_KEM_768, "");
+    let signed = sign::sign(&ctx, &template).expect("sign");
+    let start = signed.find("<enc:CipherValue>").expect("ciphertext") + "<enc:CipherValue>".len();
+    let start = signed.len() - signed[start..].trim_start().len();
+    let mut split = signed.clone();
+    split.insert_str(start + 7, "]]>");
+    split.insert_str(start + 3, "<!--split--><![CDATA[");
+    let doc = uppsala::parse(&split).expect("parse split ciphertext");
+    assert!(verify::verify(&ctx, &split)
+        .expect("split ciphertext")
+        .is_valid());
+    assert!(verify::verify_document(&ctx, &doc)
+        .expect("split ciphertext")
+        .is_valid());
+
+    let invalid = signed.replace("</enc:CipherValue>", "<!--split-->!</enc:CipherValue>");
+    let doc = uppsala::parse(&invalid).expect("parse trailing content");
+    assert!(matches!(
+        verify::verify(&ctx, &invalid),
+        Err(Error::Base64(_))
+    ));
+    assert!(matches!(
+        verify::verify_document(&ctx, &doc),
+        Err(Error::Base64(_))
+    ));
+}
+
+/// A configured signer owns a fixed HMAC key and cannot use the fresh KEM secret.
+#[test]
+fn ml_kem_hmac_rejects_injected_signer_only_for_kem_templates() {
+    let key =
+        kryptering::SoftwareKey::from_symmetric_bytes(kryptering::KeyAlgorithm::Hmac, &[7; 32])
+            .expect("HMAC key");
+    let signer = kryptering::SoftwareSigner::new(
+        kryptering::SignatureAlgorithm::Hmac(kryptering::HashAlgorithm::Sha256),
+        key,
+    )
+    .expect("HMAC signer");
+    let ctx = ml_kem_recipient_context().with_hsm_signer(Box::new(signer));
+    let template = build_hmac_ml_kem_template(algorithm::ML_KEM_768, "");
+    let mut doc = uppsala::parse(&template).expect("parse template");
+    assert!(matches!(
+        sign::sign(&ctx, &template),
+        Err(Error::UnsupportedAlgorithm(_))
+    ));
+    assert!(matches!(
+        sign::sign_document(&ctx, &mut doc),
+        Err(Error::UnsupportedAlgorithm(_))
+    ));
+
+    let mut plain = template.clone();
+    plain.replace_range(
+        plain.find("<KeyInfo>").expect("KeyInfo")..plain.find("<Object").expect("Object"),
+        "",
+    );
+    sign::sign(&ctx, &plain).expect("plain HMAC with injected signer");
+    let mut doc = uppsala::parse(&plain).expect("parse plain template");
+    sign::sign_document(&ctx, &mut doc).expect("plain HMAC document with injected signer");
+}
+
+/// An unqualified parent cannot identify a recipient for XML Encryption.
+#[test]
+fn ml_kem_hmac_requires_encrypted_key_namespace() {
+    let ctx = ml_kem_recipient_context();
+    let template = build_hmac_ml_kem_template(algorithm::ML_KEM_768, "")
+        .replace("<enc:EncryptedKey ", r#"<EncryptedKey xmlns="" "#)
+        .replace("</enc:EncryptedKey>", "</EncryptedKey>");
+    let mut doc = uppsala::parse(&template).expect("parse template");
+    assert!(matches!(
+        sign::sign(&ctx, &template),
+        Err(Error::XmlStructure(_))
+    ));
+    assert!(matches!(
+        sign::sign_document(&ctx, &mut doc),
+        Err(Error::XmlStructure(_))
+    ));
+}
+
+/// Only the direct XML Encryption CipherData/CipherValue can hold the encapsulation.
+#[test]
+fn ml_kem_hmac_ignores_extension_cipher_values() {
+    let ctx = ml_kem_recipient_context();
+    let template = build_hmac_ml_kem_template(
+        algorithm::ML_KEM_768,
+        r#"<KeyInfo xmlns:ext="urn:extension"><ext:CipherValue/><enc:CipherValue/></KeyInfo>"#,
+    );
+    let signed = sign::sign(&ctx, &template).expect("sign");
+    assert!(signed.contains("<ext:CipherValue/><enc:CipherValue/>"));
+    assert!(verify::verify(&ctx, &signed).expect("verify").is_valid());
+    let mut doc = uppsala::parse(&template).expect("parse template");
+    sign::sign_document(&ctx, &mut doc).expect("sign document");
+    assert!(verify::verify_document(&ctx, &doc)
+        .expect("verify document")
+        .is_valid());
+
+    let missing = template.replace("<enc:CipherValue/>", "<CipherValue/>");
+    assert!(matches!(
+        sign::sign(&ctx, &missing),
+        Err(Error::MissingElement(_))
     ));
 }

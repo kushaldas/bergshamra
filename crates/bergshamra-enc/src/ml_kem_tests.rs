@@ -543,6 +543,12 @@ fn ml_kem_negative_multi_recipient_template_fails_closed() {
         ),
         "mixed ML-KEM + AES-KW multi-recipient template must fail closed"
     );
+    for template in [&multi_ml_kem_tmpl, &mixed_tmpl] {
+        assert!(matches!(
+            decrypt::decrypt(&ctx, template),
+            Err(Error::Crypto(msg)) if msg.contains("multi-recipient")
+        ));
+    }
 }
 
 /// Regression test: in a prefixed template without a default namespace, a
@@ -605,4 +611,58 @@ fn ml_kem_preserves_local_namespace_declaration_on_cipher_value() {
 
     let decrypted = decrypt::decrypt(&dec_ctx, &encrypted).expect("decrypt prefixed template");
     assert_eq!(decrypted, plaintext);
+}
+
+/// A usable symmetric key must never mask a direct ML-KEM unwrap error,
+/// regardless of its position in KeyInfo.
+#[test]
+fn ml_kem_decryption_rejects_key_name_and_derived_key_fallbacks() {
+    let mut keys = KeysManager::new();
+    keys.add_key(
+        loader::load_aes_key(&[7; 32])
+            .expect("AES key")
+            .with_name("aes"),
+    );
+    let ctx = EncContext::new(keys);
+    let derived = format!(
+        r#"<DerivedKey xmlns="http://www.w3.org/2009/xmlenc11#">
+          <KeyDerivationMethod Algorithm="{}"/>
+          <MasterKeyName>aes</MasterKeyName>
+        </DerivedKey>"#,
+        algorithm::CONCAT_KDF
+    );
+    let kem = format!(
+        r#"<EncryptedKey>
+          <EncryptionMethod Algorithm="{}"/>
+          <ds:KeyInfo><ds:KeyName>missing</ds:KeyName></ds:KeyInfo>
+          <CipherData><CipherValue>AA==</CipherValue></CipherData>
+        </EncryptedKey>"#,
+        algorithm::ML_KEM_768
+    );
+    for alternative in ["<ds:KeyName>aes</ds:KeyName>", &derived] {
+        let template = format!(
+            r#"<EncryptedData xmlns="http://www.w3.org/2001/04/xmlenc#" xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+              <EncryptionMethod Algorithm="{}"/>
+              <ds:KeyInfo>{alternative}</ds:KeyInfo>
+              <CipherData><CipherValue/></CipherData>
+            </EncryptedData>"#,
+            algorithm::AES256_GCM
+        );
+        let encrypted = encrypt::encrypt(&ctx, &template, b"payload").expect("encrypt");
+        assert_eq!(
+            decrypt::decrypt(&ctx, &encrypted).expect("control"),
+            "payload"
+        );
+        for both in [format!("{kem}{alternative}"), format!("{alternative}{kem}")] {
+            let xml = encrypted.replace(alternative, &both);
+            assert!(
+                matches!(decrypt::decrypt(&ctx, &xml), Err(Error::KeyNotFound(msg)) if msg.contains("missing"))
+            );
+            let malformed = xml.replace("AA==", "!");
+            assert!(matches!(
+                decrypt::decrypt(&ctx, &malformed),
+                Err(Error::Base64(_))
+            ));
+        }
+    }
 }

@@ -4355,16 +4355,13 @@ fn try_unwrap_encrypted_key(
             .ok_or_else(|| Error::MissingElement("CipherData on EncryptedKey".into()))?;
         let cipher_value = find_child_element(doc, cipher_data, ns::ENC, ns::node::CIPHER_VALUE)
             .ok_or_else(|| Error::MissingElement("CipherValue on EncryptedKey".into()))?;
-        let b64_text = element_text(doc, cipher_value).unwrap_or("").trim();
-        let clean: std::borrow::Cow<'_, str> = if b64_text.bytes().any(|b| b.is_ascii_whitespace())
-        {
-            std::borrow::Cow::Owned(b64_text.chars().filter(|c| !c.is_whitespace()).collect())
-        } else {
-            std::borrow::Cow::Borrowed(b64_text)
-        };
+        let mut clean = complete_element_text(doc, cipher_value);
+        if clean.trim_ascii().bytes().any(|b| b.is_ascii_whitespace()) {
+            clean.to_mut().retain(|c| !c.is_ascii_whitespace());
+        }
         use base64::Engine;
         let cipher_bytes = base64::engine::general_purpose::STANDARD
-            .decode(clean.as_ref())
+            .decode(clean.trim_ascii())
             .map_err(|e| Error::Base64(format!("EncryptedKey CipherValue: {e}")))?;
         let ek_key_info = find_child_element(doc, enc_key_node, ns::DSIG, ns::node::KEY_INFO);
         let session_key_bytes =
@@ -4515,7 +4512,8 @@ fn decapsulate_ml_kem_for_hmac(
             let child_ns = elem.name.namespace_uri.as_deref().unwrap_or("");
             let local = &*elem.name.local_name;
             if child_ns == ns::DSIG && local == ns::node::KEY_NAME {
-                let name = element_text(doc, child).unwrap_or("").trim();
+                let name = complete_element_text(doc, child);
+                let name = name.trim();
                 if !name.is_empty() {
                     let key = manager.find_by_name(name).ok_or_else(|| {
                         Error::KeyNotFound(format!("ML-KEM private key '{name}' not found"))
@@ -4812,6 +4810,19 @@ fn read_inclusive_prefixes(doc: &Document<'_>, node: NodeId) -> Vec<String> {
         }
     }
     Vec::new()
+}
+
+/// Borrows a single text or CDATA node and joins split values in document
+/// order. Comments must never hide part of a recipient name or ciphertext.
+fn complete_element_text<'a>(doc: &'a Document<'_>, id: NodeId) -> std::borrow::Cow<'a, str> {
+    let single = doc
+        .first_child(id)
+        .filter(|&first| doc.next_sibling(first).is_none())
+        .and_then(|first| doc.text_content(first));
+    match single {
+        Some(text) => std::borrow::Cow::Borrowed(text),
+        None => std::borrow::Cow::Owned(doc.text_content_deep(id)),
+    }
 }
 
 /// Extract text content from the first Text/CData child of an element.

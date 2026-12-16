@@ -53,7 +53,9 @@ symmetric key establishment with wire-level `xmlsec` 1.3.12 interoperability.
    Support all standard FIPS 203 / LAMPS / OpenSSL key formats under
    `rustcrypto` + `post-quantum` (OIDs `2.16.840.1.101.3.4.4.{1,2,3}`):
    - LAMPS seed-only `[0]` CHOICE PKCS#8 PEM/DER (via `ml-kem`'s `DecodePrivateKey`).
-   - OpenSSL `SEQUENCE { OCTET STRING(64-byte seed), OCTET STRING(expanded dk) }` PKCS#8 PEM/DER (extracting and validating the 64-byte seed, deriving SPKI via `DecapsulationKey::from_seed`).
+   - OpenSSL `SEQUENCE { OCTET STRING(64-byte seed), OCTET STRING(expanded dk) }` PKCS#8 PEM/DER.
+     The loader requires exactly two fields and compares the entire expanded key
+     in constant time against the key derived from the seed.
    - Encrypted PKCS#8 PEM/DER (PBES2 decryption feeding into the same parser).
    - Standard SPKI public keys (PEM, DER, and inline `<dsig11:DEREncodedKeyValue>`).
    - Key generation via `bergshamra_keys::loader::generate_ml_kem_key` and typed lookup via `KeysManager::{find_ml_kem, find_ml_kem_private}`.
@@ -68,8 +70,10 @@ symmetric key establishment with wire-level `xmlsec` 1.3.12 interoperability.
    `enveloping-sha256-hmac-sha256-kt-ml-kem-{512,768,1024}` suite. Encapsulation
    and `<CipherValue>` population run before the `<Reference>` digest pass so
    signatures covering `<EncryptedKey>` or `<KeyInfo>` digest the populated
-   ciphertext. ML-KEM keys and URIs are strictly rejected if used directly as an
-   XML-DSig `<SignatureMethod>`.
+   ciphertext. Enveloped signing can stream the payload because the enveloped
+   transform excludes the signature, including its ciphertext. An injected HSM
+   signer cannot use the fresh shared secret, so signing rejects that combination.
+   ML-KEM keys and URIs are rejected as an XML-DSig `<SignatureMethod>`.
 
 5. **Provider isolation.**
    The `ml-kem` crate in `bergshamra-keys` is gated exclusively behind the
@@ -128,7 +132,9 @@ symmetric key establishment with wire-level `xmlsec` 1.3.12 interoperability.
   an independent random shared secret, multiple `<xenc:EncryptedKey>` siblings
   cannot share one CEK or HMAC key directly. Templates containing an ML-KEM
   `<EncryptedKey>` alongside any other `<EncryptedKey>` fail closed on
-  `encrypt()` and `sign()`.
+  `encrypt()`, `decrypt()`, and `sign()`. During decryption a direct ML-KEM
+  recipient takes precedence over sibling `KeyName` and `DerivedKey` elements.
+  Any decapsulation error ends key resolution.
 - **Secret zeroization:** Private seeds, 32-byte shared secrets, and derived
   CEKs / ephemeral HMAC keys are held in `zeroize::Zeroizing<Vec<u8>>` buffers
   and wiped on drop.

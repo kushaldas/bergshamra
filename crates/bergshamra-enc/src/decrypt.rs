@@ -143,7 +143,13 @@ fn resolve_decryption_key(
     let key_info_id = find_child_element(doc, enc_data_id, ns::DSIG, ns::node::KEY_INFO);
 
     if let Some(ki_id) = key_info_id {
-        // Try all EncryptedKey elements inside KeyInfo -- use the first that succeeds
+        // The direct KEM establishes the content key. Propagate every failure
+        // before a sibling DerivedKey or KeyName can supply a different key.
+        if let Some((id, _)) = crate::encrypt::direct_ml_kem_recipient(doc, ki_id)? {
+            return decrypt_encrypted_key(ctx, doc, id, id_map, expected_key_size);
+        }
+
+        // Legacy transports allow trying multiple recipients.
         let mut last_ek_error = None;
         // Capture the last DerivedKey error too. Silently swallowing derivation
         // failures used to fall through to the KeyName lookup below, which

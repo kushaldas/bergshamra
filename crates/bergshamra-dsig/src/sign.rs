@@ -142,7 +142,6 @@ fn sign_owned_with_target(
         // Populate ML-KEM <EncryptedKey><CipherValue> before computing Reference
         // digests so references to #EK or <KeyInfo> cover the ciphertext.
         if ml_kem_hmac_secret.is_none()
-            && ctx.hsm_signer.is_none()
             && bergshamra_crypto::sign::is_hmac_algorithm(&sig_method_uri)
         {
             if let Some((ek_node_id, ek_uri, ek_cv_id)) =
@@ -1036,13 +1035,6 @@ pub fn sign_enveloped_xml(
         let mut key_info_ids: Vec<String> = Vec::new();
         let mut can_stream = true;
         if let Some(ki_xml) = options.key_info_xml {
-            // Direct ML-KEM <EncryptedKey> encapsulation generates the ephemeral
-            // HMAC signing key during template signing; route those templates
-            // through the DOM signer so encapsulation and <CipherValue>
-            // population share one code path.
-            if ki_xml.contains("ml-kem-") {
-                can_stream = false;
-            }
             let mut ki_wrapped = String::with_capacity(ki_xml.len() + 72);
             ki_wrapped.push_str("<_bwrap xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">");
             ki_wrapped.push_str(ki_xml);
@@ -2881,7 +2873,7 @@ fn populate_ml_kem_encrypted_key_document(
     sig_node: NodeId,
     sig_method_uri: &str,
 ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, Error> {
-    if ctx.hsm_signer.is_some() || !bergshamra_crypto::sign::is_hmac_algorithm(sig_method_uri) {
+    if !bergshamra_crypto::sign::is_hmac_algorithm(sig_method_uri) {
         return Ok(None);
     }
     let (ek_cv_id, kem_ciphertext, shared_secret) = {
@@ -2922,10 +2914,12 @@ fn find_ml_kem_encrypted_key_for_sig<'a>(
         };
         let child_ns = elem.name.namespace_uri.as_deref().unwrap_or("");
         let child_local = &*elem.name.local_name;
-        if child_local != ns::node::ENCRYPTED_KEY || (child_ns != ns::ENC && !child_ns.is_empty()) {
+        if child_local != ns::node::ENCRYPTED_KEY {
             continue;
         }
-        encrypted_key_count += 1;
+        if child_ns == ns::ENC {
+            encrypted_key_count += 1;
+        }
 
         let Some(enc_method) =
             find_child_element(doc, child_id, ns::ENC, ns::node::ENCRYPTION_METHOD)
@@ -2940,13 +2934,21 @@ fn find_ml_kem_encrypted_key_for_sig<'a>(
         };
 
         if bergshamra_crypto::kem::is_ml_kem_uri(alg_uri) {
+            // Reject malformed templates before any fallback to a manager key.
+            if child_ns != ns::ENC {
+                return Err(Error::XmlStructure(
+                    "ML-KEM EncryptedKey requires the XML Encryption namespace".into(),
+                ));
+            }
             if ml_kem_ek.is_some() {
                 return Err(Error::Crypto(
                     "multi-recipient signing with direct ML-KEM EncryptedKey is not supported"
                         .into(),
                 ));
             }
-            let cv_id = find_descendant_element_by_local(doc, child_id, ns::node::CIPHER_VALUE)
+            let cipher_data = find_child_element(doc, child_id, ns::ENC, ns::node::CIPHER_DATA)
+                .ok_or_else(|| Error::MissingElement("CipherData on EncryptedKey".into()))?;
+            let cv_id = find_child_element(doc, cipher_data, ns::ENC, ns::node::CIPHER_VALUE)
                 .ok_or_else(|| Error::MissingElement("CipherValue on EncryptedKey".into()))?;
             if !doc.text_content_deep(cv_id).trim().is_empty() {
                 return Err(Error::Crypto(
@@ -2979,6 +2981,13 @@ fn encapsulate_ml_kem_for_hmac(
     enc_key_id: NodeId,
     ek_uri: &str,
 ) -> Result<(Vec<u8>, zeroize::Zeroizing<Vec<u8>>), Error> {
+    // An injected signer cannot consume the ephemeral HMAC key. Check here
+    // so string, document and streaming callers all reject the combination.
+    if ctx.hsm_signer.is_some() {
+        return Err(Error::UnsupportedAlgorithm(
+            "ML-KEM key establishment cannot be used with an HSM signer".into(),
+        ));
+    }
     let variant = bergshamra_crypto::kem::variant_from_uri(ek_uri)?;
     let public_key = resolve_ml_kem_public_key_for_hmac(ctx, doc, enc_key_id, variant)?;
     bergshamra_crypto::kem::encapsulate(ek_uri, &public_key)

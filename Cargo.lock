@@ -298,6 +298,7 @@ dependencies = [
  "rsa",
  "slh-dsa",
  "spki 0.7.3",
+ "subtle",
  "tsp-ltv",
  "uppsala",
  "x25519-dalek",

@@ -155,75 +155,64 @@ fn format_cipher_value_replacement(cv_xml: &str, content_b64: &str) -> String {
     out
 }
 
-/// Inspect `<EncryptedData><ds:KeyInfo>` for a direct ML-KEM `<EncryptedKey>`.
-///
-/// Fails closed if an ML-KEM `<EncryptedKey>` appears alongside any other
-/// `<EncryptedKey>` under the same `<KeyInfo>`, because each ML-KEM
-/// encapsulation yields an independent random shared secret and cannot directly
-/// share one CEK across multiple recipients.
+/// Locates the empty ciphertext placeholder required by an encryption template.
 fn find_ml_kem_encrypted_key<'a>(
-    doc: &'a Document<'a>,
+    doc: &'a Document<'_>,
     enc_data_id: NodeId,
 ) -> Result<Option<(NodeId, &'a str, NodeId)>, Error> {
     let Some(ki_id) = find_child_element(doc, enc_data_id, ns::DSIG, ns::node::KEY_INFO) else {
         return Ok(None);
     };
+    let Some((ek_id, uri)) = direct_ml_kem_recipient(doc, ki_id)? else {
+        return Ok(None);
+    };
+    let cipher_data = find_child_element(doc, ek_id, ns::ENC, ns::node::CIPHER_DATA)
+        .ok_or_else(|| Error::MissingElement("CipherData on EncryptedKey".into()))?;
+    let cv_id = find_child_element(doc, cipher_data, ns::ENC, ns::node::CIPHER_VALUE)
+        .ok_or_else(|| Error::MissingElement("CipherValue on EncryptedKey".into()))?;
+    if !doc.text_content_deep(cv_id).trim().is_empty() {
+        return Err(Error::Crypto(
+            "ML-KEM EncryptedKey template must have an empty CipherValue".into(),
+        ));
+    }
+    Ok(Some((ek_id, uri, cv_id)))
+}
 
-    let mut encrypted_key_count: usize = 0;
-    let mut ml_kem_ek: Option<(NodeId, &'a str, NodeId)> = None;
-
-    for child_id in doc.children(ki_id) {
-        let Some(elem) = doc.element(child_id) else {
-            continue;
-        };
-        let child_ns = elem.name.namespace_uri.as_deref().unwrap_or("");
-        let child_local = &*elem.name.local_name;
-        if child_ns != ns::ENC || child_local != ns::node::ENCRYPTED_KEY {
+/// Finds the direct ML-KEM recipient before encryption or decryption selects
+/// any other key source. Each encapsulation establishes an independent CEK.
+///
+/// # Errors
+///
+/// Returns an error if another encrypted key shares the same KeyInfo.
+pub(crate) fn direct_ml_kem_recipient<'a>(
+    doc: &'a Document<'_>,
+    ki_id: NodeId,
+) -> Result<Option<(NodeId, &'a str)>, Error> {
+    let mut count = 0;
+    let mut recipient = None;
+    for id in doc.children_iter(ki_id) {
+        if !doc
+            .element(id)
+            .is_some_and(|e| e.matches_name_ns(ns::ENC, ns::node::ENCRYPTED_KEY))
+        {
             continue;
         }
-        encrypted_key_count += 1;
-
-        let Some(ek_method_id) =
-            find_child_element(doc, child_id, ns::ENC, ns::node::ENCRYPTION_METHOD)
-        else {
-            continue;
-        };
-        let Some(ek_uri) = doc
-            .element(ek_method_id)
+        count += 1;
+        if let Some(uri) = doc
+            .first_child_element_by_name_ns(id, ns::ENC, ns::node::ENCRYPTION_METHOD)
+            .and_then(|method| doc.element(method))
             .and_then(|e| e.get_attribute(ns::attr::ALGORITHM))
-        else {
-            continue;
-        };
-
-        if bergshamra_crypto::kem::is_ml_kem_uri(ek_uri) {
-            if ml_kem_ek.is_some() {
-                return Err(Error::Crypto(
-                    "multi-recipient encryption with direct ML-KEM EncryptedKey is not supported"
-                        .into(),
-                ));
-            }
-            let cipher_data_id = find_child_element(doc, child_id, ns::ENC, ns::node::CIPHER_DATA)
-                .ok_or_else(|| Error::MissingElement("CipherData on EncryptedKey".into()))?;
-            let cipher_value_id =
-                find_child_element(doc, cipher_data_id, ns::ENC, ns::node::CIPHER_VALUE)
-                    .ok_or_else(|| Error::MissingElement("CipherValue on EncryptedKey".into()))?;
-            let cv_text = doc.text_content_deep(cipher_value_id);
-            if !cv_text.trim().is_empty() {
-                return Err(Error::Crypto(
-                    "ML-KEM EncryptedKey template must have an empty CipherValue".into(),
-                ));
-            }
-            ml_kem_ek = Some((child_id, ek_uri, cipher_value_id));
+            .filter(|uri| bergshamra_crypto::kem::is_ml_kem_uri(uri))
+        {
+            recipient = Some((id, uri));
         }
     }
-
-    if ml_kem_ek.is_some() && encrypted_key_count > 1 {
+    if recipient.is_some() && count > 1 {
         return Err(Error::Crypto(
             "multi-recipient encryption with direct ML-KEM EncryptedKey is not supported".into(),
         ));
     }
-
-    Ok(ml_kem_ek)
+    Ok(recipient)
 }
 
 /// Encapsulate a fresh ML-KEM shared secret to the recipient key referenced by
