@@ -163,7 +163,7 @@ fn find_ml_kem_encrypted_key<'a>(
     let Some(ki_id) = find_child_element(doc, enc_data_id, ns::DSIG, ns::node::KEY_INFO) else {
         return Ok(None);
     };
-    let Some((ek_id, uri)) = direct_ml_kem_recipient(doc, ki_id)? else {
+    let Some((ek_id, uri)) = direct_ml_kem_recipient(doc, doc.children_iter(ki_id))? else {
         return Ok(None);
     };
     let cipher_data = find_child_element(doc, ek_id, ns::ENC, ns::node::CIPHER_DATA)
@@ -186,11 +186,11 @@ fn find_ml_kem_encrypted_key<'a>(
 /// Returns an error if another encrypted key shares the same KeyInfo.
 pub(crate) fn direct_ml_kem_recipient<'a>(
     doc: &'a Document<'_>,
-    ki_id: NodeId,
+    candidates: impl IntoIterator<Item = NodeId>,
 ) -> Result<Option<(NodeId, &'a str)>, Error> {
     let mut count = 0;
     let mut recipient = None;
-    for id in doc.children_iter(ki_id) {
+    for id in candidates {
         if !doc
             .element(id)
             .is_some_and(|e| e.matches_name_ns(ns::ENC, ns::node::ENCRYPTED_KEY))
