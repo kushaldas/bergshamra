@@ -1,4 +1,7 @@
-use bergshamra_enc::{decrypt::decrypt, EncContext};
+use bergshamra_enc::{
+    decrypt::{decrypt, decrypt_with_carried_key},
+    EncContext,
+};
 use bergshamra_keys::{Key, KeyData, KeyUsage, KeysManager};
 use kryptering::KeyAlgorithm;
 
@@ -14,20 +17,22 @@ fn context() -> EncContext {
     EncContext::new(keys)
 }
 
+const MERLIN: &str = include_str!(
+    "../../../test-data/merlin-xmlenc-five/encrypt-element-aes256-cbc-carried-kw-aes256.xml"
+);
+
 fn document(ids: &[&str]) -> String {
     let methods: String = ids.iter().map(|id| format!(
         r##"<RetrievalMethod Type="http://www.w3.org/2001/04/xmlenc#EncryptedKey" URI="#{id}"/>"##
     )).collect();
-    include_str!(
-        "../../../test-data/merlin-xmlenc-five/encrypt-element-aes256-cbc-carried-kw-aes256.xml"
-    )
-    .replace("<KeyName>Foo Key</KeyName>", &methods)
-    .replace("<CarriedKeyName>Foo Key</CarriedKeyName>", "")
-    .replace(
-        "Recipient=\"someone else\"",
-        "Id=\"ek-ned\" Recipient=\"someone else\"",
-    )
-    .replace("Recipient=\"you\"", "Id=\"ek-jed\" Recipient=\"you\"")
+    MERLIN
+        .replace("<KeyName>Foo Key</KeyName>", &methods)
+        .replace("<CarriedKeyName>Foo Key</CarriedKeyName>", "")
+        .replace(
+            "Recipient=\"someone else\"",
+            "Id=\"ek-ned\" Recipient=\"someone else\"",
+        )
+        .replace("Recipient=\"you\"", "Id=\"ek-jed\" Recipient=\"you\"")
 }
 
 #[test]
@@ -139,5 +144,86 @@ fn rejects_mixed_direct_ml_kem_recipients_in_either_order() {
             decrypt(&context(), &xml),
             Err(bergshamra_core::Error::Crypto(message)) if message.contains("multi-recipient")
         ));
+    }
+}
+
+#[test]
+fn selects_one_merlin_recipient_only_when_requested() {
+    let ctx = context();
+    assert!(decrypt(&ctx, MERLIN).is_err());
+    let plaintext = decrypt_with_carried_key(&ctx, MERLIN, &["alias", "you"]).unwrap();
+    assert!(String::from_utf8(plaintext)
+        .unwrap()
+        .contains("<Number>1234 567890 12345</Number>"));
+    for recipients in [&[][..], &["other"], &["you", "someone else"]] {
+        assert!(matches!(
+            decrypt_with_carried_key(&ctx, MERLIN, recipients),
+            Err(bergshamra_core::Error::Key(_))
+        ));
+    }
+}
+
+#[test]
+fn binds_sibling_keys_to_the_authenticated_wrapper_and_data() {
+    let xml = MERLIN
+        .replace(
+            "  <KeyInfo xmlns=\"http://www.w3.org/2000/09/xmldsig#\">\n    <EncryptedKey",
+            "  <EncryptedKey",
+        )
+        .replace("  </KeyInfo>\n</PurchaseOrder>", "</PurchaseOrder>")
+        .replace("<EncryptedData ", "<EncryptedData Id=\"data\" ")
+        .replace(
+            "<CarriedKeyName>",
+            r##"<ReferenceList><DataReference URI="#data"/></ReferenceList><CarriedKeyName>"##,
+        );
+    let ctx = context();
+    let decrypt = |input: &str| decrypt_with_carried_key(&ctx, input, &["you"]);
+    assert!(decrypt(&xml).is_ok());
+    for invalid in [
+        xml.replace("#data", "#other"),
+        xml.replace("#data", "https://example.org/#data"),
+        xml.replace("<Items>", "<Items ID=\"data\">"),
+        xml.replace("Id=\"data\"", "xmlns:p=\"urn:test\" p:Id=\"data\""),
+        xml.replace("<EncryptedKey ", "<Other><EncryptedKey ")
+            .replace("</EncryptedKey>", "</EncryptedKey></Other>"),
+        xml.replace(
+            "<Items>",
+            "<EncryptedData xmlns=\"http://www.w3.org/2001/04/xmlenc#\"/><Items>",
+        ),
+    ] {
+        assert!(decrypt(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn rejects_ambiguous_or_unmatched_carried_keys() {
+    let ctx = context();
+    for invalid in [
+        MERLIN.replace("Recipient=\"you\"", ""),
+        MERLIN.replace(
+            "Recipient=\"you\"",
+            "xmlns:p=\"urn:test\" p:Recipient=\"you\"",
+        ),
+        MERLIN.replace("someone else", "you"),
+        MERLIN.replace("<KeyName>Foo Key", "<KeyName> Foo Key"),
+        MERLIN.replace("Foo Key", " "),
+        MERLIN.replace(
+            "<CarriedKeyName>",
+            "<CarriedKeyName>other</CarriedKeyName><CarriedKeyName>",
+        ),
+        MERLIN.replace("<KeyName>Foo Key", "<KeyName>jed</KeyName><KeyName>Foo Key"),
+        MERLIN.replace("<KeyName>Foo Key", "<KeyName><nested>Foo</nested> Key"),
+        MERLIN.replace(
+            "<KeyName>Foo Key",
+            "<RetrievalMethod URI=\"#key\"/><KeyName>Foo Key",
+        ),
+    ] {
+        assert!(
+            matches!(
+                decrypt_with_carried_key(&ctx, &invalid, &["you"]),
+                Err(bergshamra_core::Error::Key(_))
+            ),
+            "{invalid}"
+        );
     }
 }

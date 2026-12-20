@@ -10,6 +10,8 @@
 //! 5. Decrypt using resolved key and algorithm
 //! 6. Replace `<EncryptedData>` with plaintext depending on Type attribute
 
+mod carried;
+
 use crate::context::EncContext;
 use bergshamra_core::{algorithm, ns, Error};
 use std::collections::{HashMap, HashSet};
@@ -29,6 +31,32 @@ pub fn decrypt(ctx: &EncContext, xml: &str) -> Result<String, Error> {
 ///
 /// Returns the raw decrypted bytes, supporting non-UTF-8 content.
 pub fn decrypt_to_bytes(ctx: &EncContext, xml: &str) -> Result<Vec<u8>, Error> {
+    decrypt_document(ctx, xml, None)
+}
+
+/// Decrypt one direct EncryptedData child of an authenticated, self-contained XML wrapper.
+///
+/// The caller must verify the entire wrapper and supply trusted, exact Recipient values.
+/// Only sibling EncryptedKeys and keys in sibling ds:KeyInfo elements participate.
+/// A ReferenceList, if present, must contain one local DataReference to this data.
+/// Returns bytes with the same replacement semantics as [`decrypt_to_bytes`].
+///
+/// # Errors
+/// Returns an error for missing or ambiguous matches, competing key sources,
+/// cipher references, direct ML-KEM, malformed XML or decryption failure.
+pub fn decrypt_with_carried_key(
+    ctx: &EncContext,
+    authenticated_xml: &str,
+    recipients: &[&str],
+) -> Result<Vec<u8>, Error> {
+    decrypt_document(ctx, authenticated_xml, Some(recipients))
+}
+
+fn decrypt_document(
+    ctx: &EncContext,
+    xml: &str,
+    recipients: Option<&[&str]>,
+) -> Result<Vec<u8>, Error> {
     let doc = uppsala::parse(xml).map_err(|e| Error::XmlParse(e.to_string()))?;
 
     // Build ID map
@@ -37,9 +65,17 @@ pub fn decrypt_to_bytes(ctx: &EncContext, xml: &str) -> Result<Vec<u8>, Error> {
     id_attrs.extend(extra);
     let (id_map, ambiguous_ids) = build_id_map(&doc, &id_attrs);
 
-    // Find first <EncryptedData> element
-    let enc_data_id = find_element(&doc, ns::ENC, ns::node::ENCRYPTED_DATA)
-        .ok_or_else(|| Error::MissingElement("EncryptedData".into()))?;
+    let (enc_data_id, carried_key) = match recipients {
+        Some(allowed) => {
+            let (data, key) = carried::select(&doc, allowed, &ambiguous_ids)?;
+            (data, Some(key))
+        }
+        None => (
+            find_element(&doc, ns::ENC, ns::node::ENCRYPTED_DATA)
+                .ok_or_else(|| Error::MissingElement("EncryptedData".into()))?,
+            None,
+        ),
+    };
 
     // Read Type attribute (Element or Content)
     let enc_type = doc
@@ -58,8 +94,12 @@ pub fn decrypt_to_bytes(ctx: &EncContext, xml: &str) -> Result<Vec<u8>, Error> {
         .ok_or_else(|| Error::MissingAttribute("Algorithm on EncryptionMethod".into()))?;
 
     // Resolve decryption key
-    let key_bytes =
-        resolve_decryption_key(ctx, &doc, enc_data_id, &id_map, &ambiguous_ids, enc_uri)?;
+    let key_bytes = match carried_key {
+        Some(key) => {
+            decrypt_encrypted_key(ctx, &doc, key, &id_map, key_length_for_algorithm(enc_uri))?
+        }
+        None => resolve_decryption_key(ctx, &doc, enc_data_id, &id_map, &ambiguous_ids, enc_uri)?,
+    };
 
     // Read CipherData/CipherValue
     let cipher_data_id = find_child_element(&doc, enc_data_id, ns::ENC, ns::node::CIPHER_DATA)
