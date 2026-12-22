@@ -1,20 +1,29 @@
 use bergshamra_enc::{
     decrypt::{decrypt, decrypt_with_carried_key},
+    encrypt::encrypt,
     EncContext,
 };
 use bergshamra_keys::{Key, KeyData, KeyUsage, KeysManager};
 use kryptering::KeyAlgorithm;
 
-fn context() -> EncContext {
-    let mut jed = Key::new(
-        KeyData::from_symmetric_bytes(KeyAlgorithm::Aes, b"abcdefghijklmnopqrstuvwxyz012345")
-            .unwrap(),
-        KeyUsage::Any,
-    );
-    jed.name = Some("jed".into());
+const JED: (&str, &[u8]) = ("jed", b"abcdefghijklmnopqrstuvwxyz012345");
+const OTHER: (&str, &[u8]) = ("other", &[7; 32]);
+
+fn context_with(named_keys: &[(&str, &[u8])]) -> EncContext {
     let mut keys = KeysManager::new();
-    keys.add_key(jed);
+    for (name, bytes) in named_keys {
+        let mut key = Key::new(
+            KeyData::from_symmetric_bytes(KeyAlgorithm::Aes, bytes).unwrap(),
+            KeyUsage::Any,
+        );
+        key.name = Some((*name).into());
+        keys.add_key(key);
+    }
     EncContext::new(keys)
+}
+
+fn context() -> EncContext {
+    context_with(&[JED])
 }
 
 const MERLIN: &str = include_str!(
@@ -226,4 +235,106 @@ fn rejects_ambiguous_or_unmatched_carried_keys() {
             "{invalid}"
         );
     }
+}
+
+#[test]
+fn unwraps_with_the_named_aes_key_among_keys_of_the_same_size() {
+    let ctx = context_with(&[OTHER, JED]);
+    let plaintext = decrypt_with_carried_key(&ctx, MERLIN, &["you"]).unwrap();
+    assert!(String::from_utf8(plaintext)
+        .unwrap()
+        .contains("<Number>1234 567890 12345</Number>"));
+    assert!(decrypt(&ctx, &document(&["ek-jed"])).is_ok());
+}
+
+#[test]
+fn unwraps_with_a_key_of_the_right_size_when_the_name_does_not_match() {
+    let unnamed_match = context_with(&[("alias", JED.1)]);
+    let wrong_size = context_with(&[("jed", &[7; 16]), ("alias", JED.1)]);
+    for ctx in [unnamed_match, wrong_size] {
+        assert!(decrypt_with_carried_key(&ctx, MERLIN, &["you"]).is_ok());
+    }
+}
+
+#[test]
+fn wraps_with_the_named_aes_key_among_keys_of_the_same_size() {
+    let template = r#"<EncryptedData xmlns="http://www.w3.org/2001/04/xmlenc#" Type="http://www.w3.org/2001/04/xmlenc#Element"><EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes256-cbc"/><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><EncryptedKey xmlns="http://www.w3.org/2001/04/xmlenc#"><EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#kw-aes256"/><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><KeyName>jed</KeyName></KeyInfo><CipherData><CipherValue/></CipherData></EncryptedKey></KeyInfo><CipherData><CipherValue/></CipherData></EncryptedData>"#;
+    let encrypted = encrypt(
+        &context_with(&[OTHER, JED]),
+        template,
+        b"<secret>value</secret>",
+    )
+    .unwrap();
+    assert!(decrypt(&context(), &encrypted)
+        .unwrap()
+        .contains("<secret>value</secret>"));
+}
+
+#[test]
+fn matches_id_attributes_by_local_name() {
+    let xml = document(&["ek-jed"]);
+    let mut ctx = context();
+    ctx.add_id_attr("p:Ref");
+
+    let repeated = xml.replace(
+        r#"Id="ek-jed""#,
+        r#"xmlns:p="urn:test" Id="ek-jed" p:Id="ek-jed""#,
+    );
+    assert!(decrypt(&ctx, &repeated).is_ok());
+
+    let duplicate = xml.replace("<Items>", r#"<Items xmlns:q="urn:test" q:Ref="ek-jed">"#);
+    assert!(matches!(
+        decrypt(&ctx, &duplicate),
+        Err(bergshamra_core::Error::InvalidUri(_))
+    ));
+}
+
+const MERLIN_CIPHER_REFERENCE: &str =
+    include_str!("../../../test-data/merlin-xmlenc-five/encrypt-element-aes192-cbc-ref.xml");
+
+fn cipher_reference_context() -> EncContext {
+    let mut ctx = context_with(&[("jeb", b"abcdefghijklmnopqrstuvwx")]);
+    ctx.add_id_attr("p:Ref");
+    ctx
+}
+
+#[test]
+fn rejects_an_ambiguous_cipher_reference() {
+    let ctx = cipher_reference_context();
+    let start = MERLIN_CIPHER_REFERENCE.find("<Transform xmlns=").unwrap();
+    let end = MERLIN_CIPHER_REFERENCE.find("</Transform>").unwrap() + "</Transform>".len();
+    let xml = MERLIN_CIPHER_REFERENCE
+        .replace(&MERLIN_CIPHER_REFERENCE[start..end], "")
+        .replace("URI=\"\"", "URI=\"#example1\"");
+    let with_later_ref = |value: &str| {
+        xml.replace(
+            "</PurchaseOrder>",
+            &format!(r#"<Note xmlns:q="urn:test" q:Ref="{value}"/></PurchaseOrder>"#),
+        )
+    };
+    assert!(decrypt(&ctx, &with_later_ref("unrelated")).is_ok());
+    assert!(matches!(
+        decrypt(&ctx, &with_later_ref("example1")),
+        Err(bergshamra_core::Error::InvalidUri(_))
+    ));
+}
+
+#[test]
+fn cipher_reference_xpath_requires_the_named_attribute() {
+    let ctx = cipher_reference_context();
+    assert!(decrypt(&ctx, MERLIN_CIPHER_REFERENCE).is_ok());
+    let earlier_qualified_id = MERLIN_CIPHER_REFERENCE.replace(
+        "<Items>",
+        r#"<CipherValue xmlns="http://www.example.org/repository" xmlns:q="urn:test" q:Id="example1">!</CipherValue><Items>"#,
+    );
+    assert!(decrypt(&ctx, &earlier_qualified_id).is_ok());
+    let xml = MERLIN_CIPHER_REFERENCE.replace(
+        "repository\" Id=\"example1\"",
+        "repository\" xmlns:q=\"urn:test\" q:Ref=\"example1\"",
+    );
+    assert_ne!(xml, MERLIN_CIPHER_REFERENCE);
+    assert!(matches!(
+        decrypt(&ctx, &xml),
+        Err(bergshamra_core::Error::Transform(_))
+    ));
 }

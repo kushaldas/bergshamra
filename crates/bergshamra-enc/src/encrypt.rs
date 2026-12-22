@@ -498,11 +498,9 @@ fn encrypt_session_key(
                         result = fill_originator_key_value(ctx, &doc, node_id, &result)?;
                         kw.wrap(&kek, session_key)?
                     } else {
-                        let aes_key = ctx
-                            .keys_manager
-                            .find_aes_by_size(expected_kek_size)
-                            .or_else(|| ctx.keys_manager.find_aes())
-                            .ok_or_else(|| Error::Key("no AES key for key wrap".into()))?;
+                        let aes_key =
+                            crate::decrypt::find_aes_kek(ctx, &doc, node_id, expected_kek_size)
+                                .ok_or_else(|| Error::Key("no AES key for key wrap".into()))?;
                         let kek_bytes = aes_key
                             .symmetric_key_bytes()
                             .ok_or_else(|| Error::Key("AES key has no bytes".into()))?;

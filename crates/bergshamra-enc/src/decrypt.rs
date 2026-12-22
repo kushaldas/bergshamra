@@ -419,11 +419,7 @@ fn decrypt_encrypted_key(
                 {
                     return kw.unwrap(&kek, &cipher_bytes).map(Zeroizing::new);
                 }
-                // Fall back to named/static AES key
-                let aes_key = ctx
-                    .keys_manager
-                    .find_aes_by_size(expected_kek_size)
-                    .or_else(|| ctx.keys_manager.find_aes())
+                let aes_key = find_aes_kek(ctx, doc, enc_key_id, expected_kek_size)
                     .ok_or_else(|| Error::Key("no AES key for key unwrap".into()))?;
                 let kek_bytes = aes_key
                     .symmetric_key_bytes()
@@ -560,6 +556,29 @@ fn decrypt_ml_kem_encrypted_key(
     Err(Error::UnsupportedAlgorithm(format!(
         "ML-KEM requires the post-quantum feature: {enc_uri}"
     )))
+}
+
+pub(crate) fn find_aes_kek<'a>(
+    ctx: &'a EncContext,
+    doc: &Document<'_>,
+    enc_key_id: NodeId,
+    size: usize,
+) -> Option<&'a bergshamra_keys::Key> {
+    let name = find_child_element(doc, enc_key_id, ns::DSIG, ns::node::KEY_INFO)
+        .and_then(|info| find_child_element(doc, info, ns::DSIG, ns::node::KEY_NAME))
+        .map(|id| doc.text_content_deep(id));
+    let named = name.as_deref().map(str::trim).and_then(|name| {
+        ctx.keys_manager.keys().find(|key| {
+            key.name.as_deref() == Some(name)
+                && key.data.algorithm() == kryptering::KeyAlgorithm::Aes
+                && key
+                    .symmetric_key_bytes()
+                    .is_some_and(|bytes| bytes.len() == size)
+        })
+    });
+    named
+        .or_else(|| ctx.keys_manager.find_aes_by_size(size))
+        .or_else(|| ctx.keys_manager.find_aes())
 }
 
 /// Resolve the key-encryption key (KEK) for an EncryptedKey that uses a regular cipher.
@@ -1382,7 +1401,7 @@ fn resolve_cipher_reference(
                 algorithm::XPATH => {
                     // XPath transform for CipherReference: evaluate XPath on the
                     // document and collect matching text content.
-                    result = apply_cipher_ref_xpath(doc, id_map, child_id)?;
+                    result = apply_cipher_ref_xpath(doc, child_id)?;
                 }
                 _ => {
                     return Err(Error::UnsupportedAlgorithm(format!(
@@ -1402,11 +1421,7 @@ fn resolve_cipher_reference(
 ///   `self::text()[parent::PREFIX:ELEM[@Id="VALUE"]]`
 /// which selects text nodes whose parent element matches the given
 /// namespace-qualified name and has Id=VALUE.
-fn apply_cipher_ref_xpath(
-    doc: &Document<'_>,
-    id_map: &HashMap<String, NodeId>,
-    transform_id: NodeId,
-) -> Result<Vec<u8>, Error> {
+fn apply_cipher_ref_xpath(doc: &Document<'_>, transform_id: NodeId) -> Result<Vec<u8>, Error> {
     // Get the XPath expression text
     let xpath_id = doc
         .children(transform_id)
@@ -1449,21 +1464,6 @@ fn apply_cipher_ref_xpath(
                 // Parse predicate: [@Id="VALUE"] or [@Id='VALUE']
                 let id_value = parse_attr_predicate(pred_part, "Id");
 
-                // Find matching element and collect its text children
-                if let Some(id_val) = id_value {
-                    // Look up by ID first for efficiency
-                    if let Some(&target_id) = id_map.get(id_val) {
-                        if let Some(elem) = doc.element(target_id) {
-                            let target_ns = elem.name.namespace_uri.as_deref().unwrap_or("");
-                            let target_local = &*elem.name.local_name;
-                            if target_ns == ns_uri && target_local == local_name {
-                                return Ok(collect_text_content(doc, target_id).into_bytes());
-                            }
-                        }
-                    }
-                }
-
-                // Fall back to scanning all elements
                 for node_id in doc.descendants(doc.root()) {
                     let elem = match doc.element(node_id) {
                         Some(e) => e,
@@ -1473,8 +1473,7 @@ fn apply_cipher_ref_xpath(
                     let node_local = &*elem.name.local_name;
                     if node_ns == ns_uri && node_local == local_name {
                         if let Some(id_val) = id_value {
-                            let node_id_attr = elem.get_attribute("Id").unwrap_or("");
-                            if node_id_attr != id_val {
+                            if doc.get_attribute_exact(node_id, None, "Id") != Some(id_val) {
                                 continue;
                             }
                         }
@@ -1779,30 +1778,37 @@ fn build_id_map(
     doc: &Document<'_>,
     attr_names: &[&str],
 ) -> (HashMap<String, NodeId>, HashSet<String>) {
+    let matcher = bergshamra_xml::document::IdAttrMatcher::new(attr_names.iter().copied());
     let mut map = HashMap::new();
     let mut ambiguous = HashSet::new();
     for node_id in doc.descendants(doc.root()) {
-        if let Some(elem) = doc.element(node_id) {
-            for attr_name in attr_names {
-                let mut values = elem
-                    .attributes
-                    .iter()
-                    .filter(|attr| attr.name.local_name == *attr_name)
-                    .map(|attr| attr.value.as_ref());
-                let Some(first) = values.next() else { continue };
-                if map
-                    .insert(first.to_owned(), node_id)
-                    .is_some_and(|prior| prior != node_id)
-                {
+        let Some(elem) = doc.element(node_id) else {
+            continue;
+        };
+        let mut first_values: Vec<(&str, &str)> = Vec::new();
+        for attr in &elem.attributes {
+            let local = attr.name.local_name.as_ref();
+            let value = attr.value.as_ref();
+            if !matcher.matches(attr.name.namespace_uri.as_deref(), local) {
+                continue;
+            }
+            if let Some(&(_, first)) = first_values.iter().find(|(name, _)| *name == local) {
+                if value != first {
                     ambiguous.insert(first.to_owned());
+                    ambiguous.insert(value.to_owned());
                 }
-                for other in values {
-                    ambiguous.insert(first.to_owned());
-                    ambiguous.insert(other.to_owned());
-                }
+                continue;
+            }
+            first_values.push((local, value));
+            if map
+                .insert(value.to_owned(), node_id)
+                .is_some_and(|prior| prior != node_id)
+            {
+                ambiguous.insert(value.to_owned());
             }
         }
     }
+    map.retain(|id, _| !ambiguous.contains(id));
     (map, ambiguous)
 }
 
