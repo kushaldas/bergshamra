@@ -10,9 +10,11 @@
 //! 5. Decrypt using resolved key and algorithm
 //! 6. Replace `<EncryptedData>` with plaintext depending on Type attribute
 
+mod carried;
+
 use crate::context::EncContext;
 use bergshamra_core::{algorithm, ns, Error};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uppsala::{Document, NodeId};
 use zeroize::Zeroizing;
 
@@ -29,17 +31,51 @@ pub fn decrypt(ctx: &EncContext, xml: &str) -> Result<String, Error> {
 ///
 /// Returns the raw decrypted bytes, supporting non-UTF-8 content.
 pub fn decrypt_to_bytes(ctx: &EncContext, xml: &str) -> Result<Vec<u8>, Error> {
+    decrypt_document(ctx, xml, None)
+}
+
+/// Decrypt one direct EncryptedData child of an authenticated, self-contained XML wrapper.
+///
+/// The caller must verify the entire wrapper and supply trusted, exact Recipient values.
+/// Only sibling EncryptedKeys and keys in sibling ds:KeyInfo elements participate.
+/// A ReferenceList, if present, must contain one local DataReference to this data.
+/// Returns bytes with the same replacement semantics as [`decrypt_to_bytes`].
+///
+/// # Errors
+/// Returns an error for missing or ambiguous matches, competing key sources,
+/// cipher references, direct ML-KEM, malformed XML or decryption failure.
+pub fn decrypt_with_carried_key(
+    ctx: &EncContext,
+    authenticated_xml: &str,
+    recipients: &[&str],
+) -> Result<Vec<u8>, Error> {
+    decrypt_document(ctx, authenticated_xml, Some(recipients))
+}
+
+fn decrypt_document(
+    ctx: &EncContext,
+    xml: &str,
+    recipients: Option<&[&str]>,
+) -> Result<Vec<u8>, Error> {
     let doc = uppsala::parse(xml).map_err(|e| Error::XmlParse(e.to_string()))?;
 
     // Build ID map
     let mut id_attrs: Vec<&str> = vec!["Id", "ID", "id", "AssertionID"];
     let extra: Vec<&str> = ctx.id_attrs.iter().map(|s| s.as_str()).collect();
     id_attrs.extend(extra);
-    let id_map = build_id_map(&doc, &id_attrs);
+    let (id_map, ambiguous_ids) = build_id_map(&doc, &id_attrs);
 
-    // Find first <EncryptedData> element
-    let enc_data_id = find_element(&doc, ns::ENC, ns::node::ENCRYPTED_DATA)
-        .ok_or_else(|| Error::MissingElement("EncryptedData".into()))?;
+    let (enc_data_id, carried_key) = match recipients {
+        Some(allowed) => {
+            let (data, key) = carried::select(&doc, allowed, &ambiguous_ids)?;
+            (data, Some(key))
+        }
+        None => (
+            find_element(&doc, ns::ENC, ns::node::ENCRYPTED_DATA)
+                .ok_or_else(|| Error::MissingElement("EncryptedData".into()))?,
+            None,
+        ),
+    };
 
     // Read Type attribute (Element or Content)
     let enc_type = doc
@@ -58,7 +94,12 @@ pub fn decrypt_to_bytes(ctx: &EncContext, xml: &str) -> Result<Vec<u8>, Error> {
         .ok_or_else(|| Error::MissingAttribute("Algorithm on EncryptionMethod".into()))?;
 
     // Resolve decryption key
-    let key_bytes = resolve_decryption_key(ctx, &doc, enc_data_id, &id_map, enc_uri)?;
+    let key_bytes = match carried_key {
+        Some(key) => {
+            decrypt_encrypted_key(ctx, &doc, key, &id_map, key_length_for_algorithm(enc_uri))?
+        }
+        None => resolve_decryption_key(ctx, &doc, enc_data_id, &id_map, &ambiguous_ids, enc_uri)?,
+    };
 
     // Read CipherData/CipherValue
     let cipher_data_id = find_child_element(&doc, enc_data_id, ns::ENC, ns::node::CIPHER_DATA)
@@ -137,6 +178,7 @@ fn resolve_decryption_key(
     doc: &Document<'_>,
     enc_data_id: NodeId,
     id_map: &HashMap<String, NodeId>,
+    ambiguous_ids: &HashSet<String>,
     enc_uri: &str,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
     let expected_key_size = key_length_for_algorithm(enc_uri);
@@ -145,7 +187,9 @@ fn resolve_decryption_key(
     if let Some(ki_id) = key_info_id {
         // The direct KEM establishes the content key. Propagate every failure
         // before a sibling DerivedKey or KeyName can supply a different key.
-        if let Some((id, _)) = crate::encrypt::direct_ml_kem_recipient(doc, ki_id)? {
+        if let Some((id, _)) =
+            crate::encrypt::direct_ml_kem_recipient(doc, doc.children_iter(ki_id))?
+        {
             return decrypt_encrypted_key(ctx, doc, id, id_map, expected_key_size);
         }
 
@@ -185,7 +229,8 @@ fn resolve_decryption_key(
             }
         }
 
-        // Check for KeyName
+        let mut targets = Vec::new();
+        let mut seen = HashSet::new();
         for child_id in doc.children(ki_id) {
             let elem = match doc.element(child_id) {
                 Some(e) => e,
@@ -194,7 +239,7 @@ fn resolve_decryption_key(
             let child_ns = elem.name.namespace_uri.as_deref().unwrap_or("");
             let child_local = &*elem.name.local_name;
 
-            if child_ns == ns::DSIG && child_local == ns::node::KEY_NAME {
+            if targets.is_empty() && child_ns == ns::DSIG && child_local == ns::node::KEY_NAME {
                 let name = doc.text_content_deep(child_id);
                 let name = name.trim();
                 if !name.is_empty() {
@@ -206,32 +251,57 @@ fn resolve_decryption_key(
                 }
             }
 
-            // Check for RetrievalMethod pointing to an EncryptedKey
-            if child_ns == ns::DSIG && child_local == ns::node::RETRIEVAL_METHOD {
-                if let Some(retrieval_uri) = elem.get_attribute(ns::attr::URI) {
-                    if let Some(retrieval_type) = elem.get_attribute(ns::attr::TYPE) {
-                        if retrieval_type.contains("EncryptedKey") {
-                            if let Some(id) = retrieval_uri.strip_prefix('#') {
-                                if let Some(&target_id) = id_map.get(id) {
-                                    // Verify that the target node is an element
-                                    if doc.element(target_id).is_some() {
-                                        return decrypt_encrypted_key(
-                                            ctx,
-                                            doc,
-                                            target_id,
-                                            id_map,
-                                            expected_key_size,
-                                        );
-                                    } else {
-                                        return Err(Error::InvalidUri(format!(
-                                            "cannot resolve #{id}"
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            if child_ns != ns::DSIG || child_local != ns::node::RETRIEVAL_METHOD {
+                continue;
+            }
+            if !elem
+                .get_attribute(ns::attr::TYPE)
+                .is_some_and(|ty| ty.contains("EncryptedKey"))
+            {
+                continue;
+            }
+            let Some(id) = elem
+                .get_attribute(ns::attr::URI)
+                .and_then(|uri| uri.strip_prefix('#'))
+            else {
+                continue;
+            };
+            if ambiguous_ids.contains(id) {
+                return Err(Error::InvalidUri(format!(
+                    "ambiguous EncryptedKey reference #{id}"
+                )));
+            }
+            let Some(&target_id) = id_map.get(id) else {
+                continue;
+            };
+            if elem.get_attribute(ns::attr::TYPE)
+                != Some("http://www.w3.org/2001/04/xmlenc#EncryptedKey")
+                || id.is_empty()
+                || elem
+                    .attributes
+                    .iter()
+                    .any(|a| a.name.namespace_uri.is_some())
+                || doc
+                    .children_iter(child_id)
+                    .any(|node| doc.element(node).is_some())
+                || !doc
+                    .element(target_id)
+                    .is_some_and(|target| target.matches_name_ns(ns::ENC, ns::node::ENCRYPTED_KEY))
+            {
+                return Err(Error::InvalidUri(format!(
+                    "invalid EncryptedKey reference #{id}"
+                )));
+            }
+            if seen.insert(target_id) {
+                targets.push(target_id);
+            }
+        }
+
+        crate::encrypt::direct_ml_kem_recipient(doc, targets.iter().copied())?;
+        for target_id in targets {
+            match decrypt_encrypted_key(ctx, doc, target_id, id_map, expected_key_size) {
+                Ok(key) => return Ok(key),
+                Err(error) => last_ek_error = Some(error),
             }
         }
 
@@ -349,11 +419,7 @@ fn decrypt_encrypted_key(
                 {
                     return kw.unwrap(&kek, &cipher_bytes).map(Zeroizing::new);
                 }
-                // Fall back to named/static AES key
-                let aes_key = ctx
-                    .keys_manager
-                    .find_aes_by_size(expected_kek_size)
-                    .or_else(|| ctx.keys_manager.find_aes())
+                let aes_key = find_aes_kek(ctx, doc, enc_key_id, expected_kek_size)
                     .ok_or_else(|| Error::Key("no AES key for key unwrap".into()))?;
                 let kek_bytes = aes_key
                     .symmetric_key_bytes()
@@ -490,6 +556,29 @@ fn decrypt_ml_kem_encrypted_key(
     Err(Error::UnsupportedAlgorithm(format!(
         "ML-KEM requires the post-quantum feature: {enc_uri}"
     )))
+}
+
+pub(crate) fn find_aes_kek<'a>(
+    ctx: &'a EncContext,
+    doc: &Document<'_>,
+    enc_key_id: NodeId,
+    size: usize,
+) -> Option<&'a bergshamra_keys::Key> {
+    let name = find_child_element(doc, enc_key_id, ns::DSIG, ns::node::KEY_INFO)
+        .and_then(|info| find_child_element(doc, info, ns::DSIG, ns::node::KEY_NAME))
+        .map(|id| doc.text_content_deep(id));
+    let named = name.as_deref().map(str::trim).and_then(|name| {
+        ctx.keys_manager.keys().find(|key| {
+            key.name.as_deref() == Some(name)
+                && key.data.algorithm() == kryptering::KeyAlgorithm::Aes
+                && key
+                    .symmetric_key_bytes()
+                    .is_some_and(|bytes| bytes.len() == size)
+        })
+    });
+    named
+        .or_else(|| ctx.keys_manager.find_aes_by_size(size))
+        .or_else(|| ctx.keys_manager.find_aes())
 }
 
 /// Resolve the key-encryption key (KEK) for an EncryptedKey that uses a regular cipher.
@@ -1312,7 +1401,7 @@ fn resolve_cipher_reference(
                 algorithm::XPATH => {
                     // XPath transform for CipherReference: evaluate XPath on the
                     // document and collect matching text content.
-                    result = apply_cipher_ref_xpath(doc, id_map, child_id)?;
+                    result = apply_cipher_ref_xpath(doc, child_id)?;
                 }
                 _ => {
                     return Err(Error::UnsupportedAlgorithm(format!(
@@ -1332,11 +1421,7 @@ fn resolve_cipher_reference(
 ///   `self::text()[parent::PREFIX:ELEM[@Id="VALUE"]]`
 /// which selects text nodes whose parent element matches the given
 /// namespace-qualified name and has Id=VALUE.
-fn apply_cipher_ref_xpath(
-    doc: &Document<'_>,
-    id_map: &HashMap<String, NodeId>,
-    transform_id: NodeId,
-) -> Result<Vec<u8>, Error> {
+fn apply_cipher_ref_xpath(doc: &Document<'_>, transform_id: NodeId) -> Result<Vec<u8>, Error> {
     // Get the XPath expression text
     let xpath_id = doc
         .children(transform_id)
@@ -1379,21 +1464,6 @@ fn apply_cipher_ref_xpath(
                 // Parse predicate: [@Id="VALUE"] or [@Id='VALUE']
                 let id_value = parse_attr_predicate(pred_part, "Id");
 
-                // Find matching element and collect its text children
-                if let Some(id_val) = id_value {
-                    // Look up by ID first for efficiency
-                    if let Some(&target_id) = id_map.get(id_val) {
-                        if let Some(elem) = doc.element(target_id) {
-                            let target_ns = elem.name.namespace_uri.as_deref().unwrap_or("");
-                            let target_local = &*elem.name.local_name;
-                            if target_ns == ns_uri && target_local == local_name {
-                                return Ok(collect_text_content(doc, target_id).into_bytes());
-                            }
-                        }
-                    }
-                }
-
-                // Fall back to scanning all elements
                 for node_id in doc.descendants(doc.root()) {
                     let elem = match doc.element(node_id) {
                         Some(e) => e,
@@ -1403,8 +1473,7 @@ fn apply_cipher_ref_xpath(
                     let node_local = &*elem.name.local_name;
                     if node_ns == ns_uri && node_local == local_name {
                         if let Some(id_val) = id_value {
-                            let node_id_attr = elem.get_attribute("Id").unwrap_or("");
-                            if node_id_attr != id_val {
+                            if doc.get_attribute_exact(node_id, None, "Id") != Some(id_val) {
                                 continue;
                             }
                         }
@@ -1705,18 +1774,42 @@ fn find_child_element_any_ns(
     None
 }
 
-fn build_id_map(doc: &Document<'_>, attr_names: &[&str]) -> HashMap<String, NodeId> {
+fn build_id_map(
+    doc: &Document<'_>,
+    attr_names: &[&str],
+) -> (HashMap<String, NodeId>, HashSet<String>) {
+    let matcher = bergshamra_xml::document::IdAttrMatcher::new(attr_names.iter().copied());
     let mut map = HashMap::new();
+    let mut ambiguous = HashSet::new();
     for node_id in doc.descendants(doc.root()) {
-        if let Some(elem) = doc.element(node_id) {
-            for attr_name in attr_names {
-                if let Some(val) = elem.get_attribute(attr_name) {
-                    map.insert(val.to_owned(), node_id);
+        let Some(elem) = doc.element(node_id) else {
+            continue;
+        };
+        let mut first_values: Vec<(&str, &str)> = Vec::new();
+        for attr in &elem.attributes {
+            let local = attr.name.local_name.as_ref();
+            let value = attr.value.as_ref();
+            if !matcher.matches(attr.name.namespace_uri.as_deref(), local) {
+                continue;
+            }
+            if let Some(&(_, first)) = first_values.iter().find(|(name, _)| *name == local) {
+                if value != first {
+                    ambiguous.insert(first.to_owned());
+                    ambiguous.insert(value.to_owned());
                 }
+                continue;
+            }
+            first_values.push((local, value));
+            if map
+                .insert(value.to_owned(), node_id)
+                .is_some_and(|prior| prior != node_id)
+            {
+                ambiguous.insert(value.to_owned());
             }
         }
     }
-    map
+    map.retain(|id, _| !ambiguous.contains(id));
+    (map, ambiguous)
 }
 
 /// Convert a `kryptering::Error` to a `bergshamra_core::Error`.
@@ -1806,7 +1899,7 @@ mod tests {
             <xenc:CipherValue>SGVsbG8gV29ybGQ=</xenc:CipherValue>
         </xenc:CipherData>"#;
         let doc = uppsala::parse(xml).unwrap();
-        let id_map = build_id_map(&doc, &["Id", "ID", "id"]);
+        let (id_map, _) = build_id_map(&doc, &["Id", "ID", "id"]);
         let root = doc.document_element().unwrap();
         let ctx = EncContext::new(bergshamra_keys::KeysManager::new());
         let result = read_cipher_data(&ctx, &doc, root, &id_map).unwrap();
