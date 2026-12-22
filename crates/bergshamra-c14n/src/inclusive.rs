@@ -1078,6 +1078,9 @@ impl<'a, 'doc> C14nContext<'a, 'doc> {
                 for attr in &elem.attributes {
                     if attr.name.namespace_uri.as_deref() == Some(xml_ns) {
                         let name = &*attr.name.local_name;
+                        if self.c14n11_mode && !matches!(name, "lang" | "space" | "base") {
+                            continue;
+                        }
                         // Nearest ancestor value wins (first occurrence)
                         if seen.insert(name) {
                             let already_present = existing_xml.contains(name);
@@ -1621,6 +1624,24 @@ mod tests {
             canonicalize(&doc, false, Some(&subset)).unwrap(),
             expected.as_bytes()
         );
+    }
+
+    #[test]
+    fn c14n11_subset_inherits_only_defined_xml_attributes() {
+        let doc = uppsala::parse(
+            r#"<r xml:id="R" xml:foo="x" xml:lang="en" xml:space="preserve"><c><d xml:id="D"/></c></r>"#,
+        )
+        .unwrap();
+        let c = doc.first_child(doc.document_element().unwrap()).unwrap();
+        let subset = NodeSet::tree_with_comments(c, &doc);
+        for with_comments in [false, true] {
+            let bytes =
+                crate::inclusive11::canonicalize(&doc, with_comments, Some(&subset)).unwrap();
+            assert_eq!(
+                String::from_utf8(bytes).unwrap(),
+                r#"<c xml:lang="en" xml:space="preserve"><d xml:id="D"></d></c>"#
+            );
+        }
     }
 
     #[test]
